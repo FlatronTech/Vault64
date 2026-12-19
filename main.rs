@@ -1,4 +1,4 @@
-// MADE BY FLATRONIX :D //
+﻿// MADE BY FLATRONIX :D //
 #![windows_subsystem = "windows"]
 
 use crossbeam_channel::{unbounded, Receiver, Sender};
@@ -19,7 +19,7 @@ use tray_icon::{
     TrayIcon, TrayIconBuilder, TrayIconEvent,
 };
 
-const APP_VERSION: &str = "4.0";
+const APP_VERSION: &str = "4.5";
 
 const SUPABASE_URL: &str = "https://eblytftpjtjfdpncqaiq.supabase.co";
 const SUPABASE_ANON_KEY: &str = "sb_publishable_9__Dkx_mbYzUMw06zjsZog_LQDkbYzx";
@@ -113,6 +113,172 @@ struct GithubRelease {
     html_url: Option<String>,
 }
 
+#[derive(Clone, Debug, Default, PartialEq)]
+struct GameMetadata {
+    publisher: Option<String>,
+    version: Option<String>,
+    game_title: Option<String>,
+    desc: Option<String>,
+}
+
+impl GameMetadata {
+    /// Check if `after_quote` looks like the closing `)` of a metadata field
+    /// followed by `}` or another known metadata key `key(`.
+    fn is_closing_field_quote(after_quote: &str) -> bool {
+        let after_ws = after_quote.trim_start();
+        if !after_ws.starts_with(')') {
+            return false;
+        }
+        let after_paren = after_ws[1..].trim_start();
+        if after_paren.starts_with('}') || after_paren.is_empty() {
+            return true;
+        }
+        for key in &["publisher", "version", "game_title", "desc"] {
+            if let Some(rest) = after_paren.strip_prefix(key) {
+                if rest.trim_start().starts_with('(') {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Parse a `game_metadata{ ... }` block from a GitHub release body.
+    /// Expected format:
+    /// ```
+    /// game_metadata{
+    ///   publisher("Some guy")
+    ///   version("0.2 Alpha")
+    ///   game_title("Blocky Game")
+    ///   desc("...")
+    /// }
+    /// ```
+    fn parse(body: &str) -> Option<Self> {
+        let start_kw = body.find("game_metadata")?;
+        let after_kw = &body[start_kw + "game_metadata".len()..];
+        let brace_rel = after_kw.find('{')?;
+        // Only allow whitespace between `game_metadata` and `{`
+        if !after_kw[..brace_rel].trim().is_empty() {
+            return None;
+        }
+        let inner = &after_kw[brace_rel + 1..];
+
+        let mut meta = GameMetadata::default();
+        let mut pos = 0;
+        let bytes = inner.as_bytes();
+        let mut found_closing_brace = false;
+
+        while pos < bytes.len() {
+            // Skip whitespace
+            while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+                pos += 1;
+            }
+            if pos >= bytes.len() {
+                break;
+            }
+            if bytes[pos] == b'}' {
+                found_closing_brace = true;
+                break;
+            }
+
+            // Read identifier (e.g. publisher, version, game_title, desc)
+            let key_start = pos;
+            while pos < bytes.len() && (bytes[pos].is_ascii_alphanumeric() || bytes[pos] == b'_') {
+                pos += 1;
+            }
+            let key = &inner[key_start..pos];
+            if key.is_empty() {
+                // Skip unexpected character to avoid infinite loop
+                if let Some(ch) = inner[pos..].chars().next() {
+                    pos += ch.len_utf8();
+                } else {
+                    break;
+                }
+                continue;
+            }
+
+            // Skip whitespace before '('
+            while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+                pos += 1;
+            }
+            if pos >= bytes.len() || bytes[pos] != b'(' {
+                continue;
+            }
+            pos += 1; // skip '('
+
+            // Skip whitespace before '"'
+            while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+                pos += 1;
+            }
+            if pos >= bytes.len() || bytes[pos] != b'"' {
+                // Skip until ')' if malformed
+                if let Some(rel) = inner[pos..].find(')') {
+                    pos += rel + 1;
+                }
+                continue;
+            }
+            pos += 1; // skip opening '"'
+
+            // Read string literal until closing `"` followed by `)` and next field / `}`
+            let mut val = String::new();
+            let mut esc = false;
+            let mut chars = inner[pos..].char_indices();
+            let mut consumed = 0;
+            for (ci, ch) in chars.by_ref() {
+                consumed = ci + ch.len_utf8();
+                if esc {
+                    match ch {
+                        'n' => val.push('\n'),
+                        'r' => val.push('\r'),
+                        't' => val.push('\t'),
+                        '"' => val.push('"'),
+                        '\\' => val.push('\\'),
+                        other => {
+                            val.push('\\');
+                            val.push(other);
+                        }
+                    }
+                    esc = false;
+                } else if ch == '\\' {
+                    esc = true;
+                } else if ch == '"' && Self::is_closing_field_quote(&inner[pos + consumed..]) {
+                    break;
+                } else {
+                    val.push(ch);
+                }
+            }
+            pos += consumed;
+
+            // Advance past closing ')'
+            while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+                pos += 1;
+            }
+            if pos < bytes.len() && bytes[pos] == b')' {
+                pos += 1;
+            }
+
+            match key {
+                "publisher" => meta.publisher = Some(val),
+                "version" => meta.version = Some(val),
+                "game_title" => meta.game_title = Some(val),
+                "desc" => meta.desc = Some(val),
+                _ => {}
+            }
+        }
+
+        if !found_closing_brace
+            && meta.publisher.is_none()
+            && meta.version.is_none()
+            && meta.game_title.is_none()
+            && meta.desc.is_none()
+        {
+            return None;
+        }
+
+        Some(meta)
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 struct GithubAsset {
     name: String,
@@ -133,7 +299,8 @@ enum AppTheme {
     Dark,
     Light,
     Neon,
-    Aero,
+    #[serde(alias = "Aero")]
+    LiquidGlass,
 }
 
 #[derive(Serialize, Deserialize, Default)]
@@ -171,6 +338,35 @@ enum SettingsSubTab {
     Account,
 }
 
+// --- Friends system ---
+
+#[derive(Clone, Debug, PartialEq)]
+enum FriendStatus {
+    Pending,   // we sent the request, waiting
+    Incoming,  // they sent us a request
+    Accepted,
+}
+
+#[derive(Clone, Debug)]
+struct FriendEntry {
+    friendship_id: String,
+    #[allow(dead_code)]
+    friend_id: String,
+    username: String,
+    status: FriendStatus,
+    currently_playing: Option<String>,
+}
+
+// --- Cloud sync result ---
+#[derive(Clone, Debug)]
+struct LoginPayload {
+    username: String,
+    user_id: String,
+    access_token: String,
+    library: Vec<String>,
+    playtime: HashMap<String, u64>,
+}
+
 enum AppMsg {
     ReleasesFetched(Result<Vec<GithubRelease>, String>),
     ReleasesWarning(Option<String>),
@@ -182,11 +378,17 @@ enum AppMsg {
     DownloadComplete(String),
     DownloadError(String),
     // Auth
-    LoginResult(Result<String, String>),    // Ok(username) or Err(message)
-    RegisterResult(Result<String, String>), // Ok(username) or Err(message)
+    LoginResult(Result<LoginPayload, String>),
+    RegisterResult(Result<String, String>),
     AccountUpdateResult(Result<AccountUpdateSuccess, String>),
     AccountDeleteResult(Result<(), String>),
     RestoreWindow,
+    // Cloud sync
+    CloudSyncDone,
+    // Friends
+    FriendsLoaded(Result<Vec<FriendEntry>, String>),
+    FriendRequestSent(Result<(), String>),
+    FriendActionDone(Result<(), String>),
     // Playtime & Icons
     PlaytimeTick { game: String, seconds: u64 },
     GameExited(String),
@@ -204,6 +406,7 @@ enum LauncherTab {
     Store,
     Library,
     GameDetails,
+    Friends,
     Settings,
 }
 
@@ -240,19 +443,37 @@ struct SupabaseErrorBody {
 #[derive(Deserialize)]
 struct SupabaseProfile {
     username: Option<String>,
+    #[serde(default)]
+    library: serde_json::Value,
+    #[serde(default)]
+    playtime: serde_json::Value,
+}
+
+// --- Friends API structs ---
+
+#[derive(Deserialize, Clone, Debug)]
+struct FriendshipRow {
+    friendship_id: Option<String>,
+    status: Option<String>,
+    requester: Option<String>,
+    #[allow(dead_code)]
+    addressee: Option<String>,
+    friend_id: Option<String>,
+    friend_username: Option<String>,
+    friend_currently_playing: Option<String>,
 }
 
 fn supabase_client() -> Result<reqwest::blocking::Client, String> {
     reqwest::blocking::Client::builder()
         .connect_timeout(Duration::from_secs(6))
-        .timeout(Duration::from_secs(12))
+        .timeout(Duration::from_secs(14))
         .user_agent("Vault64-Launcher")
         .build()
         .map_err(|e| e.to_string())
 }
 
-/// Sign in with email/password, returns username from profiles table.
-fn supabase_sign_in(email: &str, password: &str) -> Result<String, String> {
+/// Sign in with email/password, returns full LoginPayload (username, user_id, token, cloud data).
+fn supabase_sign_in(email: &str, password: &str) -> Result<LoginPayload, String> {
     let client = supabase_client()?;
     let url = format!("{}/auth/v1/token?grant_type=password", SUPABASE_URL);
 
@@ -274,27 +495,54 @@ fn supabase_sign_in(email: &str, password: &str) -> Result<String, String> {
             .json()
             .map_err(|e| format!("Failed to parse response: {}", e))?;
 
-        let profile_query = if let Some(ref uid) = session.user.id {
-            format!("{}/rest/v1/profiles?id=eq.{}&select=username", SUPABASE_URL, uid)
+        let user_id = session.user.id.clone().unwrap_or_default();
+        let access_token = session.access_token.clone();
+
+        // Fetch profile including cloud library/playtime
+        let profile_query = if !user_id.is_empty() {
+            format!(
+                "{}/rest/v1/profiles?id=eq.{}&select=username,library,playtime",
+                SUPABASE_URL, user_id
+            )
         } else {
-            format!("{}/rest/v1/profiles?select=username&limit=1", SUPABASE_URL)
+            format!(
+                "{}/rest/v1/profiles?select=username,library,playtime&limit=1",
+                SUPABASE_URL
+            )
         };
 
-        let user_id_resp = client
+        let mut found_username = None;
+        let mut cloud_library: Vec<String> = vec![];
+        let mut cloud_playtime: HashMap<String, u64> = HashMap::new();
+
+        if let Ok(res) = client
             .get(&profile_query)
             .header("apikey", SUPABASE_ANON_KEY)
-            .header("Authorization", format!("Bearer {}", session.access_token))
+            .header("Authorization", format!("Bearer {}", access_token))
             .header("Accept", "application/json")
-            .send();
-
-        let mut found_username = None;
-        if let Ok(res) = user_id_resp {
+            .send()
+        {
             if res.status().is_success() {
                 if let Ok(profiles) = res.json::<Vec<SupabaseProfile>>() {
                     if let Some(first) = profiles.into_iter().next() {
                         if let Some(u) = first.username {
                             if !u.trim().is_empty() {
                                 found_username = Some(u);
+                            }
+                        }
+                        // Parse library JSON array
+                        if let Some(arr) = first.library.as_array() {
+                            cloud_library = arr
+                                .iter()
+                                .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                                .collect();
+                        }
+                        // Parse playtime JSON object
+                        if let Some(obj) = first.playtime.as_object() {
+                            for (k, v) in obj {
+                                if let Some(secs) = v.as_u64() {
+                                    cloud_playtime.insert(k.clone(), secs);
+                                }
                             }
                         }
                     }
@@ -315,7 +563,13 @@ fn supabase_sign_in(email: &str, password: &str) -> Result<String, String> {
             .or(session.user.email)
             .unwrap_or_else(|| email.to_string());
 
-        Ok(username)
+        Ok(LoginPayload {
+            username,
+            user_id,
+            access_token,
+            library: cloud_library,
+            playtime: cloud_playtime,
+        })
     } else {
         let status = resp.status();
         let err: SupabaseErrorBody = resp.json().unwrap_or(SupabaseErrorBody {
@@ -332,6 +586,257 @@ fn supabase_sign_in(email: &str, password: &str) -> Result<String, String> {
             .unwrap_or_else(|| format!("HTTP {}", status));
         Err(msg)
     }
+}
+
+/// Push library + playtime to Supabase profiles table (PATCH).
+fn supabase_sync_profile(
+    user_id: &str,
+    access_token: &str,
+    library: &[String],
+    playtime: &HashMap<String, u64>,
+) -> Result<(), String> {
+    let client = supabase_client()?;
+    let url = format!("{}/rest/v1/profiles?id=eq.{}", SUPABASE_URL, user_id);
+    let lib_json: serde_json::Value = serde_json::to_value(library).unwrap_or_default();
+    let pt_json: serde_json::Value = serde_json::to_value(playtime).unwrap_or_default();
+    let body = serde_json::json!({ "library": lib_json, "playtime": pt_json });
+
+    let resp = client
+        .patch(&url)
+        .header("apikey", SUPABASE_ANON_KEY)
+        .header("Authorization", format!("Bearer {}", access_token))
+        .header("Content-Type", "application/json")
+        .header("Prefer", "return=minimal")
+        .json(&body)
+        .send()
+        .map_err(|e| format!("Network error: {}", e))?;
+
+    if resp.status().is_success() {
+        Ok(())
+    } else {
+        Err(format!("Sync failed: HTTP {}", resp.status()))
+    }
+}
+
+/// Fetch friends_view with requester info to distinguish sent vs incoming.
+fn supabase_fetch_friends_full(
+    user_id: &str,
+    access_token: &str,
+) -> Result<Vec<FriendEntry>, String> {
+    let client = supabase_client()?;
+    let url = format!(
+        "{}/rest/v1/friends_view?select=friendship_id,status,requester,addressee,friend_id,friend_username,friend_currently_playing",
+        SUPABASE_URL
+    );
+
+    let resp = client
+        .get(&url)
+        .header("apikey", SUPABASE_ANON_KEY)
+        .header("Authorization", format!("Bearer {}", access_token))
+        .header("Accept", "application/json")
+        .send()
+        .map_err(|e| format!("Network error: {}", e))?;
+
+    if !resp.status().is_success() {
+        return Err(format!("HTTP {}", resp.status()));
+    }
+
+    let rows: Vec<FriendshipRow> = resp.json().map_err(|e| format!("Parse error: {}", e))?;
+
+    let entries = rows
+        .into_iter()
+        .filter_map(|r| {
+            let status_str = r.status.as_deref().unwrap_or("pending");
+            let status = match status_str {
+                "accepted" => FriendStatus::Accepted,
+                "pending" => {
+                    // requester == me → I sent; addressee == me → they sent (incoming)
+                    if r.requester.as_deref() == Some(user_id) {
+                        FriendStatus::Pending
+                    } else {
+                        FriendStatus::Incoming
+                    }
+                }
+                _ => return None, // declined/blocked → hide
+            };
+            Some(FriendEntry {
+                friendship_id: r.friendship_id.unwrap_or_default(),
+                friend_id: r.friend_id.unwrap_or_default(),
+                username: r.friend_username.unwrap_or_else(|| "(unknown)".into()),
+                status,
+                currently_playing: r.friend_currently_playing.filter(|s| !s.trim().is_empty()),
+            })
+        })
+        .collect();
+
+    Ok(entries)
+}
+
+/// Update the current user's `currently_playing` column in Supabase profiles table.
+fn supabase_set_currently_playing(
+    user_id: &str,
+    access_token: &str,
+    game: Option<&str>,
+) -> Result<(), String> {
+    let client = supabase_client()?;
+    let url = format!("{}/rest/v1/profiles?id=eq.{}", SUPABASE_URL, user_id);
+    let body = serde_json::json!({
+        "currently_playing": game,
+    });
+
+    let resp = client
+        .patch(&url)
+        .header("apikey", SUPABASE_ANON_KEY)
+        .header("Authorization", format!("Bearer {}", access_token))
+        .header("Content-Type", "application/json")
+        .header("Prefer", "return=minimal")
+        .json(&body)
+        .send()
+        .map_err(|e| format!("Network error: {}", e))?;
+
+    if resp.status().is_success() {
+        Ok(())
+    } else {
+        Err(format!("Set playing failed: HTTP {}", resp.status()))
+    }
+}
+
+/// Send a friend request by username lookup.
+fn supabase_send_friend_request(
+    my_user_id: &str,
+    access_token: &str,
+    target_username: &str,
+) -> Result<(), String> {
+    let client = supabase_client()?;
+
+    // Find the target user's id from profiles
+    let search_url = format!(
+        "{}/rest/v1/profiles?username=eq.{}&select=id",
+        SUPABASE_URL,
+        urlencoding_simple(target_username)
+    );
+    let res = client
+        .get(&search_url)
+        .header("apikey", SUPABASE_ANON_KEY)
+        .header("Authorization", format!("Bearer {}", access_token))
+        .header("Accept", "application/json")
+        .send()
+        .map_err(|e| format!("Network error: {}", e))?;
+
+    if !res.status().is_success() {
+        return Err(format!("Search failed: HTTP {}", res.status()));
+    }
+
+    #[derive(Deserialize)]
+    struct ProfileIdRow { id: Option<String> }
+    let rows: Vec<ProfileIdRow> = res.json().map_err(|e| format!("Parse error: {}", e))?;
+    let target_id = rows
+        .into_iter()
+        .next()
+        .and_then(|r| r.id)
+        .ok_or_else(|| format!("User '{}' not found.", target_username))?;
+
+    if target_id == my_user_id {
+        return Err("You can't add yourself as a friend!".into());
+    }
+
+    // Insert friendship row
+    let insert_url = format!("{}/rest/v1/friendships", SUPABASE_URL);
+    let body = serde_json::json!({
+        "requester": my_user_id,
+        "addressee": target_id,
+        "status": "pending"
+    });
+    let ins = client
+        .post(&insert_url)
+        .header("apikey", SUPABASE_ANON_KEY)
+        .header("Authorization", format!("Bearer {}", access_token))
+        .header("Content-Type", "application/json")
+        .header("Prefer", "return=minimal")
+        .json(&body)
+        .send()
+        .map_err(|e| format!("Network error: {}", e))?;
+
+    if ins.status().is_success() {
+        Ok(())
+    } else {
+        let status = ins.status().as_u16();
+        // 409 = already exists
+        if status == 409 {
+            Err("Friend request already sent or you are already friends.".into())
+        } else {
+            Err(format!("Failed to send request: HTTP {}", status))
+        }
+    }
+}
+
+/// Accept / decline / remove a friendship.
+fn supabase_update_friendship(
+    access_token: &str,
+    friendship_id: &str,
+    new_status: &str, // "accepted" or "declined"
+) -> Result<(), String> {
+    let client = supabase_client()?;
+    let url = format!(
+        "{}/rest/v1/friendships?id=eq.{}",
+        SUPABASE_URL, friendship_id
+    );
+    let body = serde_json::json!({ "status": new_status });
+    let resp = client
+        .patch(&url)
+        .header("apikey", SUPABASE_ANON_KEY)
+        .header("Authorization", format!("Bearer {}", access_token))
+        .header("Content-Type", "application/json")
+        .header("Prefer", "return=minimal")
+        .json(&body)
+        .send()
+        .map_err(|e| format!("Network error: {}", e))?;
+
+    if resp.status().is_success() { Ok(()) } else {
+        Err(format!("HTTP {}", resp.status()))
+    }
+}
+
+/// Remove/delete a friendship row entirely.
+fn supabase_remove_friend(access_token: &str, friendship_id: &str) -> Result<(), String> {
+    let client = supabase_client()?;
+    let url = format!(
+        "{}/rest/v1/friendships?id=eq.{}",
+        SUPABASE_URL, friendship_id
+    );
+    let resp = client
+        .delete(&url)
+        .header("apikey", SUPABASE_ANON_KEY)
+        .header("Authorization", format!("Bearer {}", access_token))
+        .send()
+        .map_err(|e| format!("Network error: {}", e))?;
+
+    if resp.status().is_success() { Ok(()) } else {
+        Err(format!("HTTP {}", resp.status()))
+    }
+}
+
+/// Minimal percent-encode for URL query values (spaces → %20, etc.)
+fn urlencoding_simple(s: &str) -> String {
+    s.chars()
+        .flat_map(|c| {
+            match c {
+                'A'..='Z' | 'a'..='z' | '0'..='9' | '-' | '_' | '.' | '~' => {
+                    vec![c]
+                }
+                _ => {
+                    let mut buf = [0u8; 4];
+                    let encoded = c.encode_utf8(&mut buf);
+                    encoded
+                        .bytes()
+                        .flat_map(|b| {
+                            format!("%{:02X}", b).chars().collect::<Vec<_>>()
+                        })
+                        .collect()
+                }
+            }
+        })
+        .collect()
 }
 
 /// Sign up with email/password + username, inserts into profiles table.
@@ -738,6 +1243,56 @@ struct Vault64App {
     // System tray & close behavior
     tray: Option<AppTray>,
     should_exit: bool,
+
+    // Cloud session (populated after login)
+    user_id: String,
+    access_token: String,
+
+    // Friends tab
+    friends: Vec<FriendEntry>,
+    friends_loading: bool,
+    friends_error: Option<String>,
+    friends_add_username: String,
+    friends_add_status: Option<(bool, String)>,
+    friends_pending_action: bool,
+    last_friends_fetch: Option<std::time::Instant>,
+
+    // UI icon textures loaded from /icons/*.png
+    ui_icons: HashMap<String, egui::TextureHandle>,
+}
+
+/// Load a single UI icon (.ico preferred, .png fallback) from `/icons/<name>.*` into an egui texture.
+/// Searches next to the executable, in the working directory, and at /icons.
+fn load_ui_icon(ctx: &egui::Context, exe_icons_dir: &Path, name: &str) -> Option<egui::TextureHandle> {
+    let mut bytes_opt = None;
+    for ext in &["ico", "png"] {
+        let filename = format!("{}.{}", name, ext);
+        let candidates = [
+            exe_icons_dir.join(&filename),
+            PathBuf::from("icons").join(&filename),
+            PathBuf::from("/icons").join(&filename),
+            PathBuf::from(r"C:\icons").join(&filename),
+        ];
+
+        for cand in &candidates {
+            if let Ok(bytes) = fs::read(cand) {
+                bytes_opt = Some(bytes);
+                break;
+            }
+        }
+        if bytes_opt.is_some() {
+            break;
+        }
+    }
+
+    let bytes = bytes_opt?;
+    let img = image::load_from_memory_with_format(&bytes, image::ImageFormat::Ico)
+        .or_else(|_| image::load_from_memory(&bytes))
+        .ok()?;
+    let rgba = img.to_rgba8();
+    let size = [rgba.width() as usize, rgba.height() as usize];
+    let ci = egui::ColorImage::from_rgba_unmultiplied(size, &rgba.into_raw());
+    Some(ctx.load_texture(format!("ui_{}", name), ci, egui::TextureOptions::LINEAR))
 }
 
 impl Vault64App {
@@ -754,6 +1309,29 @@ impl Vault64App {
         fs::create_dir_all(&games_dir).ok();
         let icons_dir = config_dir.join("icons");
         fs::create_dir_all(&icons_dir).ok();
+
+        // UI icons dir: next to the .exe (or current dir as fallback)
+        let ui_icons_dir = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|p| p.to_path_buf()))
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_default())
+            .join("icons");
+
+        // Pre-load all UI icon PNGs (no existence check per user request)
+        let ui_icon_names = [
+            "store", "library", "friends", "settings", "logout", "back",
+            "add", "add_friend", "user", "notification", "accept", "decline", "remove",
+            "refresh", "pending", "gamepad", "idle", "download", "play",
+            "account", "update", "search", "game", "warning", "check",
+            "signin", "folder", "trash", "clear", "close", "controller",
+            "error", "success", "info", "edit",
+        ];
+        let mut ui_icons: HashMap<String, egui::TextureHandle> = HashMap::new();
+        for name in &ui_icon_names {
+            if let Some(tex) = load_ui_icon(&cc.egui_ctx, &ui_icons_dir, name) {
+                ui_icons.insert(name.to_string(), tex);
+            }
+        }
 
         let mut app_icon_texture = None;
         let icon_bytes = include_bytes!("../icon.ico");
@@ -862,6 +1440,22 @@ impl Vault64App {
 
             tray: AppTray::new(cc.egui_ctx.clone(), tx),
             should_exit: false,
+
+            // Cloud session
+            user_id: String::new(),
+            access_token: String::new(),
+
+            // Friends
+            friends: Vec::new(),
+            friends_loading: false,
+            friends_error: None,
+            friends_add_username: String::new(),
+            friends_add_status: None,
+            friends_pending_action: false,
+            last_friends_fetch: None,
+
+            // UI icons
+            ui_icons,
         };
 
         if app.state == AppState::Launcher {
@@ -869,7 +1463,108 @@ impl Vault64App {
             app.check_app_updates();
         }
 
+        // Check for `--launch <safe_name>` CLI argument (e.g. from Desktop shortcut)
+        let mut args = std::env::args().skip(1);
+        while let Some(arg) = args.next() {
+            if arg == "--launch" {
+                if let Some(game_arg) = args.next() {
+                    let safe_name = Self::safe_name(&game_arg);
+                    let target_dir = app.games_dir.join(&safe_name);
+                    if target_dir.exists() {
+                        app.tab = LauncherTab::Library;
+                        app.launch_game(&target_dir, &safe_name);
+                    }
+                }
+                break;
+            }
+        }
+
         app
+    }
+
+    /// Render a UI icon (PNG/ICO from icons dir) at given size, or fallback text if not loaded.
+    fn icon_img(&self, ui: &mut egui::Ui, name: &str, fallback: &str, size: f32) {
+        if let Some(tex) = self.ui_icons.get(name) {
+            ui.add(
+                egui::Image::new(tex)
+                    .fit_to_exact_size(egui::vec2(size, size))
+                    .sense(egui::Sense::hover()),
+            );
+        } else {
+            ui.label(egui::RichText::new(fallback).size(size));
+        }
+    }
+
+    /// Render a button whose icon and text are centered together inside `min_size`.
+    fn centered_icon_button(
+        ui: &mut egui::Ui,
+        icon: Option<&egui::TextureHandle>,
+        icon_size: f32,
+        text: impl Into<egui::WidgetText>,
+        min_size: egui::Vec2,
+        fill: Option<egui::Color32>,
+        rounding: impl Into<egui::Rounding>,
+    ) -> egui::Response {
+        let text: egui::WidgetText = text.into();
+        let padding = ui.spacing().button_padding;
+        let galley = text.into_galley(
+            ui,
+            Some(egui::TextWrapMode::Extend),
+            f32::INFINITY,
+            egui::TextStyle::Button,
+        );
+        let has_text = galley.size().x > 0.0;
+        let gap = if icon.is_some() && has_text { 6.0 } else { 0.0 };
+        let icon_w = if icon.is_some() { icon_size } else { 0.0 };
+
+        let content_w = icon_w + gap + galley.size().x;
+        let content_h = icon_size.max(galley.size().y);
+        let desired = egui::vec2(
+            (content_w + padding.x * 2.0).max(min_size.x),
+            (content_h + padding.y * 2.0).max(min_size.y),
+        );
+
+        let (rect, response) = ui.allocate_exact_size(desired, egui::Sense::click());
+        if ui.is_rect_visible(rect) {
+            let visuals = ui.style().interact(&response);
+            let bg = fill
+                .map(|c| {
+                    if !ui.is_enabled() {
+                        c.linear_multiply(0.45)
+                    } else if response.is_pointer_button_down_on() {
+                        c.linear_multiply(0.85)
+                    } else if response.hovered() {
+                        c.linear_multiply(1.12)
+                    } else {
+                        c
+                    }
+                })
+                .unwrap_or(visuals.weak_bg_fill);
+
+            let rounding = rounding.into();
+            ui.painter().rect(rect, rounding, bg, visuals.bg_stroke);
+
+            let start_x = rect.center().x - content_w * 0.5;
+            if let Some(tex) = icon {
+                let icon_rect = egui::Rect::from_center_size(
+                    egui::pos2(start_x + icon_size * 0.5, rect.center().y),
+                    egui::vec2(icon_size, icon_size),
+                );
+                let tint = if ui.is_enabled() {
+                    egui::Color32::WHITE
+                } else {
+                    egui::Color32::from_white_alpha(110)
+                };
+                egui::Image::new(tex).tint(tint).paint_at(ui, icon_rect);
+            }
+
+            let text_pos = egui::pos2(
+                start_x + icon_w + gap,
+                rect.center().y - galley.size().y * 0.5,
+            );
+            ui.painter().galley(text_pos, galley, visuals.text_color());
+        }
+        response
     }
 
     fn apply_theme(theme: &AppTheme, ctx: &egui::Context) {
@@ -907,25 +1602,25 @@ impl Vault64App {
                 v.selection.bg_fill = egui::Color32::from_rgb(255, 0, 128);
                 v
             }
-            AppTheme::Aero => {
+            AppTheme::LiquidGlass => {
                 let mut v = egui::Visuals::dark();
-                v.panel_fill = egui::Color32::from_rgb(12, 24, 40);
-                v.window_fill = egui::Color32::from_rgb(16, 32, 54);
-                v.widgets.noninteractive.bg_fill = egui::Color32::from_rgb(20, 42, 70);
-                v.widgets.inactive.bg_fill = egui::Color32::from_rgb(26, 54, 88);
-                v.widgets.hovered.bg_fill = egui::Color32::from_rgb(36, 76, 122);
-                v.widgets.active.bg_fill = egui::Color32::from_rgb(0, 195, 255);
-                v.selection.bg_fill = egui::Color32::from_rgb(0, 195, 255);
+                v.panel_fill = egui::Color32::from_rgba_unmultiplied(10, 14, 24, 140);
+                v.window_fill = egui::Color32::from_rgba_unmultiplied(12, 16, 28, 155);
+                v.widgets.noninteractive.bg_fill = egui::Color32::from_rgba_unmultiplied(32, 40, 60, 135);
+                v.widgets.inactive.bg_fill = egui::Color32::from_rgba_unmultiplied(46, 56, 82, 140);
+                v.widgets.hovered.bg_fill = egui::Color32::from_rgba_unmultiplied(68, 82, 118, 175);
+                v.widgets.active.bg_fill = egui::Color32::from_rgb(10, 132, 255);
+                v.selection.bg_fill = egui::Color32::from_rgba_unmultiplied(10, 132, 255, 180);
                 v
             }
         };
 
-        visuals.window_rounding = egui::Rounding::same(16.0);
-        visuals.menu_rounding = egui::Rounding::same(12.0);
-        visuals.widgets.noninteractive.rounding = egui::Rounding::same(10.0);
-        visuals.widgets.inactive.rounding = egui::Rounding::same(10.0);
-        visuals.widgets.hovered.rounding = egui::Rounding::same(10.0);
-        visuals.widgets.active.rounding = egui::Rounding::same(10.0);
+        visuals.window_rounding = egui::Rounding::same(18.0);
+        visuals.menu_rounding = egui::Rounding::same(14.0);
+        visuals.widgets.noninteractive.rounding = egui::Rounding::same(12.0);
+        visuals.widgets.inactive.rounding = egui::Rounding::same(12.0);
+        visuals.widgets.hovered.rounding = egui::Rounding::same(12.0);
+        visuals.widgets.active.rounding = egui::Rounding::same(12.0);
 
         ctx.set_visuals(visuals);
     }
@@ -939,13 +1634,13 @@ impl Vault64App {
             AppTheme::Dark => egui::Color32::from_rgb(80, 160, 255),
             AppTheme::Light => egui::Color32::from_rgb(0, 102, 220),
             AppTheme::Neon => egui::Color32::from_rgb(255, 0, 128),
-            AppTheme::Aero => egui::Color32::from_rgb(0, 195, 255),
+            AppTheme::LiquidGlass => egui::Color32::from_rgb(10, 132, 255),
         }
     }
 
     fn text_color(&self) -> egui::Color32 {
         if self.is_dark() {
-            egui::Color32::from_rgb(240, 242, 248)
+            egui::Color32::from_rgb(245, 245, 247)
         } else {
             egui::Color32::from_rgb(18, 20, 26)
         }
@@ -956,7 +1651,7 @@ impl Vault64App {
             AppTheme::Dark => egui::Color32::from_rgb(145, 150, 165),
             AppTheme::Light => egui::Color32::from_rgb(90, 95, 110),
             AppTheme::Neon => egui::Color32::from_rgb(170, 140, 200),
-            AppTheme::Aero => egui::Color32::from_rgb(135, 185, 220),
+            AppTheme::LiquidGlass => egui::Color32::from_rgb(152, 162, 179),
         }
     }
 
@@ -965,7 +1660,7 @@ impl Vault64App {
             AppTheme::Dark => egui::Color32::from_rgb(13, 14, 19),
             AppTheme::Light => egui::Color32::from_rgb(228, 232, 238),
             AppTheme::Neon => egui::Color32::from_rgb(9, 4, 16),
-            AppTheme::Aero => egui::Color32::from_rgb(12, 24, 40),
+            AppTheme::LiquidGlass => egui::Color32::from_rgba_unmultiplied(12, 16, 26, 145),
         }
     }
 
@@ -974,7 +1669,7 @@ impl Vault64App {
             AppTheme::Dark => egui::Color32::from_rgb(26, 28, 36),
             AppTheme::Light => egui::Color32::WHITE,
             AppTheme::Neon => egui::Color32::from_rgb(22, 10, 36),
-            AppTheme::Aero => egui::Color32::from_rgb(18, 38, 62),
+            AppTheme::LiquidGlass => egui::Color32::from_rgba_unmultiplied(20, 28, 46, 115),
         }
     }
 
@@ -983,15 +1678,15 @@ impl Vault64App {
             AppTheme::Dark => egui::Color32::from_rgb(35, 39, 52),
             AppTheme::Light => egui::Color32::from_rgb(238, 244, 252),
             AppTheme::Neon => egui::Color32::from_rgb(36, 16, 58),
-            AppTheme::Aero => egui::Color32::from_rgb(26, 56, 92),
+            AppTheme::LiquidGlass => egui::Color32::from_rgba_unmultiplied(34, 46, 72, 155),
         }
     }
 
     fn card_stroke(&self, hover: f32) -> egui::Stroke {
         match self.config.theme {
-            AppTheme::Aero => {
-                let alpha = (80.0 + hover * 140.0) as u8;
-                egui::Stroke::new(1.2 + hover * 0.8, egui::Color32::from_rgba_premultiplied(120, 215, 255, alpha))
+            AppTheme::LiquidGlass => {
+                let alpha = (45.0 + hover * 85.0) as u8;
+                egui::Stroke::new(1.0_f32, egui::Color32::from_white_alpha(alpha))
             }
             AppTheme::Neon => {
                 let alpha = (40.0 + hover * 160.0) as u8;
@@ -1007,31 +1702,76 @@ impl Vault64App {
         }
     }
 
-    fn paint_aero_glass(&self, painter: &egui::Painter, rect: egui::Rect, hover: f32) {
-        if self.config.theme != AppTheme::Aero {
+    fn paint_liquid_glass(&self, painter: &egui::Painter, rect: egui::Rect, hover: f32) {
+        if self.config.theme != AppTheme::LiquidGlass {
             return;
         }
 
-        let glass_rect = egui::Rect::from_min_max(
-            rect.min,
-            egui::pos2(rect.max.x, rect.min.y + rect.height() * 0.44),
-        );
-        painter.rect_filled(
-            glass_rect,
-            egui::Rounding { nw: 18.0, ne: 18.0, sw: 0.0, se: 0.0 },
-            egui::Color32::from_rgba_premultiplied(255, 255, 255, (14.0 + hover * 18.0) as u8),
-        );
-
+        // Apple glass top specular edge reflection (1px crisp light catch)
+        let alpha = (65.0 + hover * 75.0) as u8;
         painter.line_segment(
             [
-                rect.left_top() + egui::vec2(14.0, 1.0),
-                rect.right_top() + egui::vec2(-14.0, 1.0),
+                rect.left_top() + egui::vec2(18.0, 1.0),
+                rect.right_top() + egui::vec2(-18.0, 1.0),
             ],
             egui::Stroke::new(
-                1.5_f32,
-                egui::Color32::from_rgba_premultiplied(160, 230, 255, (110.0 + hover * 90.0) as u8),
+                1.0_f32,
+                egui::Color32::from_white_alpha(alpha),
             ),
         );
+    }
+
+    fn paint_liquid_backdrop(painter: &egui::Painter, rect: egui::Rect) {
+        let w = rect.width();
+        let h = rect.height();
+
+        // 1. Top-right luminous electric sapphire bloom
+        let center_sapphire = egui::pos2(rect.right() - w * 0.22, rect.top() + h * 0.18);
+        for i in (1..=20).rev() {
+            let r = w * 0.038 * (i as f32);
+            let alpha = ((21 - i) * 3) as u8;
+            painter.circle_filled(
+                center_sapphire,
+                r,
+                egui::Color32::from_rgba_unmultiplied(10, 110, 255, alpha),
+            );
+        }
+
+        // 2. Bottom-left deep violet/amethyst liquid orb
+        let center_violet = egui::pos2(rect.left() + w * 0.20, rect.bottom() - h * 0.22);
+        for i in (1..=20).rev() {
+            let r = w * 0.036 * (i as f32);
+            let alpha = ((21 - i) * 3) as u8;
+            painter.circle_filled(
+                center_violet,
+                r,
+                egui::Color32::from_rgba_unmultiplied(130, 40, 235, alpha),
+            );
+        }
+
+        // 3. Center-right vibrant aqua shimmer
+        let center_aqua = egui::pos2(rect.left() + w * 0.55, rect.top() + h * 0.58);
+        for i in (1..=16).rev() {
+            let r = w * 0.030 * (i as f32);
+            let alpha = ((17 - i) * 3) as u8;
+            painter.circle_filled(
+                center_aqua,
+                r,
+                egui::Color32::from_rgba_unmultiplied(0, 210, 195, alpha),
+            );
+        }
+
+        // 4. Subtle top-left warm indigo light
+        let center_indigo = egui::pos2(rect.left() + w * 0.08, rect.top() + h * 0.05);
+        for i in (1..=12).rev() {
+            let r = w * 0.028 * (i as f32);
+            let alpha = ((13 - i) * 2) as u8;
+            painter.circle_filled(
+                center_indigo,
+                r,
+                egui::Color32::from_rgba_unmultiplied(65, 80, 210, alpha),
+            );
+        }
     }
 
     fn success_color(&self) -> egui::Color32 {
@@ -1150,21 +1890,63 @@ impl Vault64App {
             })
     }
 
+    fn release_metadata(release: &GithubRelease) -> Option<GameMetadata> {
+        release.body.as_deref().and_then(GameMetadata::parse)
+    }
+
+    fn release_title(release: &GithubRelease) -> String {
+        if let Some(meta) = Self::release_metadata(release) {
+            if let Some(title) = meta.game_title {
+                if !title.trim().is_empty() {
+                    return title;
+                }
+            }
+        }
+        release
+            .name
+            .clone()
+            .unwrap_or_else(|| release.tag_name.clone())
+    }
+
+    fn release_description(release: &GithubRelease) -> Option<String> {
+        if let Some(meta) = Self::release_metadata(release) {
+            return meta.desc.filter(|d| !d.trim().is_empty());
+        }
+        release.body.clone().filter(|b| !b.trim().is_empty())
+    }
+
     fn matches_release(release: &GithubRelease, query: &str) -> bool {
         let q = query.trim().to_lowercase();
         if q.is_empty() {
             return true;
         }
 
-        let name = release
-            .name
-            .clone()
-            .unwrap_or_else(|| release.tag_name.clone())
-            .to_lowercase();
+        let title = Self::release_title(release).to_lowercase();
+        if title.contains(&q) || release.tag_name.to_lowercase().contains(&q) {
+            return true;
+        }
+
+        if let Some(meta) = Self::release_metadata(release) {
+            let pub_match = meta
+                .publisher
+                .as_deref()
+                .map(|p| p.to_lowercase().contains(&q))
+                .unwrap_or(false);
+            let ver_match = meta
+                .version
+                .as_deref()
+                .map(|v| v.to_lowercase().contains(&q))
+                .unwrap_or(false);
+            let desc_match = meta
+                .desc
+                .as_deref()
+                .map(|d| d.to_lowercase().contains(&q))
+                .unwrap_or(false);
+            return pub_match || ver_match || desc_match;
+        }
 
         let body = release.body.clone().unwrap_or_default().to_lowercase();
-
-        name.contains(&q) || release.tag_name.to_lowercase().contains(&q) || body.contains(&q)
+        body.contains(&q)
     }
 
     fn change_tab(&mut self, new_tab: LauncherTab) {
@@ -1172,6 +1954,9 @@ impl Vault64App {
             self.previous_tab = self.tab;
             self.tab = new_tab;
             self.tab_switch_counter += 1;
+            if self.tab == LauncherTab::Friends {
+                self.fetch_friends();
+            }
         }
     }
 
@@ -1180,6 +1965,65 @@ impl Vault64App {
         if let Ok(json) = serde_json::to_string_pretty(&self.config) {
             fs::write(config_path, json).ok();
         }
+        // Push to cloud on every config save (non-blocking)
+        self.sync_to_cloud();
+    }
+
+    /// Push library + playtime to Supabase in a background thread.
+    fn sync_to_cloud(&self) {
+        if self.user_id.is_empty() || self.access_token.is_empty() {
+            return;
+        }
+        let uid = self.user_id.clone();
+        let token = self.access_token.clone();
+        let library = self.config.library.clone();
+        let playtime = self.config.playtime.clone();
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let _ = supabase_sync_profile(&uid, &token, &library, &playtime);
+            let _ = tx.send(AppMsg::CloudSyncDone);
+        });
+    }
+
+    /// Update the current user's rich presence (currently playing game) in Supabase.
+    fn update_currently_playing(&self) {
+        if self.user_id.is_empty() || self.access_token.is_empty() {
+            return;
+        }
+        let uid = self.user_id.clone();
+        let token = self.access_token.clone();
+        let game_to_report = self.active_games.iter().next().map(|safe_name| {
+            if let Some(releases) = &self.releases {
+                if let Some(rel) = releases.iter().find(|r| {
+                    let rname = Self::release_title(r);
+                    Self::safe_name(&rname) == *safe_name
+                }) {
+                    return Self::release_title(rel);
+                }
+            }
+            safe_name.clone()
+        });
+
+        std::thread::spawn(move || {
+            let _ = supabase_set_currently_playing(&uid, &token, game_to_report.as_deref());
+        });
+    }
+
+    /// Fetch the friends list from Supabase in a background thread.
+    fn fetch_friends(&mut self) {
+        if self.access_token.is_empty() {
+            return;
+        }
+        self.last_friends_fetch = Some(std::time::Instant::now());
+        self.friends_loading = true;
+        self.friends_error = None;
+        let token = self.access_token.clone();
+        let uid = self.user_id.clone();
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let res = supabase_fetch_friends_full(&uid, &token);
+            let _ = tx.send(AppMsg::FriendsLoaded(res));
+        });
     }
 
     fn cache_path(config_dir: &Path) -> PathBuf {
@@ -2072,7 +2916,7 @@ impl Vault64App {
 
     fn download_release_icons(&self, releases: &[GithubRelease]) {
         for release in releases {
-            let game_name = release.name.clone().unwrap_or_else(|| release.tag_name.clone());
+            let game_name = Self::release_title(release);
             let safe_name = Self::safe_name(&game_name);
             let dest = self.icons_dir.join(format!("{}.ico", safe_name));
 
@@ -2114,7 +2958,7 @@ impl Vault64App {
         let mut check_list = Vec::new();
         if let Some(releases) = &self.releases {
             for r in releases {
-                let name = r.name.clone().unwrap_or_else(|| r.tag_name.clone());
+                let name = Self::release_title(r);
                 let safe = Self::safe_name(&name);
                 if !self.game_icons.contains_key(&safe) {
                     check_list.push(safe);
@@ -2171,6 +3015,79 @@ impl Vault64App {
         }
     }
 
+    /// Create a Desktop shortcut (.lnk) that launches the game through Vault64 Launcher.
+    fn create_desktop_shortcut(&self, safe_name: &str) {
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+            let Some(user_dirs) = directories::UserDirs::new() else {
+                return;
+            };
+            let Some(desktop_dir) = user_dirs.desktop_dir() else {
+                return;
+            };
+            let Ok(exe_path) = std::env::current_exe() else {
+                return;
+            };
+
+            let lnk_path = desktop_dir.join(format!("{}.lnk", safe_name));
+            let work_dir = exe_path
+                .parent()
+                .map(|p| p.to_path_buf())
+                .unwrap_or_default();
+
+            let cached_ico = self.icons_dir.join(format!("{}.ico", safe_name));
+            let game_dir = self.games_dir.join(safe_name);
+            let game_ico = game_dir.join("icon.ico");
+            let icon_path = if cached_ico.exists() {
+                cached_ico
+            } else if game_ico.exists() {
+                game_ico
+            } else if let Some(found) = Self::find_icon_in_dir(&game_dir) {
+                found
+            } else {
+                exe_path.clone()
+            };
+
+            let launch_args = format!("--launch \"{}\"", safe_name);
+
+            thread::spawn(move || {
+                let ps_script = r#"
+$ws = New-Object -ComObject WScript.Shell
+$s = $ws.CreateShortcut($env:V64_LNK)
+$s.TargetPath = $env:V64_EXE
+$s.Arguments = $env:V64_ARGS
+$s.WorkingDirectory = $env:V64_DIR
+$s.IconLocation = $env:V64_ICO
+$s.Save()
+"#;
+                let _ = Command::new("powershell")
+                    .args([
+                        "-NoProfile",
+                        "-NonInteractive",
+                        "-WindowStyle",
+                        "Hidden",
+                        "-Command",
+                        ps_script,
+                    ])
+                    .env("V64_LNK", &lnk_path)
+                    .env("V64_EXE", &exe_path)
+                    .env("V64_ARGS", &launch_args)
+                    .env("V64_DIR", &work_dir)
+                    .env("V64_ICO", &icon_path)
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .status();
+            });
+        }
+
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = safe_name;
+        }
+    }
+
     fn launch_game(&mut self, target_dir: &Path, safe_name: &str) {
         if let Some(exe_path) = Self::find_executable(target_dir) {
             match Command::new(&exe_path)
@@ -2180,6 +3097,7 @@ impl Vault64App {
                 Ok(mut child) => {
                     self.download_status = "".to_string();
                     self.active_games.insert(safe_name.to_string());
+                    self.update_currently_playing();
 
                     let tx = self.tx.clone();
                     let game_id = safe_name.to_string();
@@ -2260,7 +3178,7 @@ impl Vault64App {
                 AppMsg::AppUpdateError(err) => {
                     self.app_update_downloading = false;
                     self.app_update_status = format!("Update error: {}", err);
-                    self.app_update_info = format!("❌ {}", err);
+                    self.app_update_info = format!("Error: {}", err);
                 }
                 AppMsg::DownloadProgress(progress, status) => {
                     self.download_progress = progress;
@@ -2271,33 +3189,88 @@ impl Vault64App {
                     self.download_progress = 1.0;
                     self.download_status = format!("{}", name);
                     self.load_icon_texture(ctx, &name);
+                    self.create_desktop_shortcut(&name);
                     ctx.request_repaint();
                 }
                 AppMsg::DownloadError(err) => {
                     self.is_downloading = false;
                     self.download_status = format!("Error: {}", err);
                 }
-                AppMsg::LoginResult(Ok(username)) => {
+                AppMsg::LoginResult(Ok(payload)) => {
                     self.login_pending = false;
                     self.login_error = None;
-                    self.login_username = username.clone();
+                    self.login_username = payload.username.clone();
+                    self.user_id = payload.user_id.clone();
+                    self.access_token = payload.access_token.clone();
+
+                    // Merge cloud library (additive — cloud wins)
+                    for item in &payload.library {
+                        if !self.config.library.contains(item) {
+                            self.config.library.push(item.clone());
+                        }
+                    }
+                    // Merge playtime (take max per game to never lose time)
+                    for (game, secs) in &payload.playtime {
+                        let local = self.config.playtime.entry(game.clone()).or_insert(0);
+                        if *secs > *local {
+                            *local = *secs;
+                        }
+                    }
 
                     if self.remember_me {
-                        let saved = format!("{}|{}", username, self.login_email);
+                        let saved = format!("{}|{}", payload.username, self.login_email);
                         self.config.remembered_username = Some(saved);
                     } else {
                         self.config.remembered_username = None;
                     }
 
                     self.save_config();
+                    self.sync_to_cloud();
                     self.state = AppState::Launcher;
                     self.tab_switch_counter += 1;
                     self.fetch_releases();
                     self.check_app_updates();
+                    self.fetch_friends();
                 }
                 AppMsg::LoginResult(Err(msg)) => {
                     self.login_pending = false;
                     self.login_error = Some(msg);
+                }
+                AppMsg::CloudSyncDone => {
+                    // Cloud sync completed — no visible feedback needed
+                }
+                AppMsg::FriendsLoaded(Ok(list)) => {
+                    self.friends_loading = false;
+                    self.friends = list;
+                    ctx.request_repaint();
+                }
+                AppMsg::FriendsLoaded(Err(e)) => {
+                    self.friends_loading = false;
+                    self.friends_error = Some(e);
+                    ctx.request_repaint();
+                }
+                AppMsg::FriendRequestSent(Ok(())) => {
+                    self.friends_pending_action = false;
+                    self.friends_add_status = Some((false, "Friend request sent!".into()));
+                    self.friends_add_username.clear();
+                    self.fetch_friends();
+                    ctx.request_repaint();
+                }
+                AppMsg::FriendRequestSent(Err(e)) => {
+                    self.friends_pending_action = false;
+                    self.friends_add_status = Some((true, e));
+                    ctx.request_repaint();
+                }
+                AppMsg::FriendActionDone(Ok(())) => {
+                    self.friends_pending_action = false;
+                    self.fetch_friends();
+                    ctx.request_repaint();
+                }
+                AppMsg::FriendActionDone(Err(e)) => {
+                    self.friends_pending_action = false;
+                    self.friends_error = Some(e);
+                    self.fetch_friends();
+                    ctx.request_repaint();
                 }
                 AppMsg::RegisterResult(Ok(username)) => {
                     self.reg_pending = false;
@@ -2389,6 +3362,7 @@ impl Vault64App {
                 AppMsg::GameExited(game) => {
                     self.active_games.remove(&game);
                     self.save_config();
+                    self.update_currently_playing();
                     ctx.request_repaint();
                 }
                 AppMsg::IconDownloaded(game) => {
@@ -2402,7 +3376,17 @@ impl Vault64App {
     fn ui_login(&mut self, ctx: &egui::Context) {
         let alpha = ctx.animate_value_with_time(egui::Id::new("login_fade_in"), 1.0, 0.45);
 
-        egui::CentralPanel::default().show(ctx, |ui| {
+        let central_frame = egui::Frame::none().fill(if self.config.theme == AppTheme::LiquidGlass {
+            egui::Color32::from_rgba_unmultiplied(10, 14, 24, 130)
+        } else {
+            self.panel_bg()
+        });
+
+        egui::CentralPanel::default().frame(central_frame).show(ctx, |ui| {
+            if self.config.theme == AppTheme::LiquidGlass {
+                Self::paint_liquid_backdrop(ui.painter(), ui.max_rect());
+            }
+
             ui.vertical_centered(|ui| {
                 let top_space = if self.show_register {
                     (ui.available_height() / 9.0).max(10.0)
@@ -2456,7 +3440,7 @@ impl Vault64App {
                                     );
                                 });
                         } else {
-                            ui.label(egui::RichText::new("🎮").size(52.0));
+                            self.icon_img(ui, "gamepad", "", 52.0);
                         }
 
                         ui.add_space(10.0);
@@ -2597,7 +3581,7 @@ impl Vault64App {
                                     .inner_margin(egui::vec2(12.0, 8.0))
                                     .show(ui, |ui| {
                                         ui.horizontal(|ui| {
-                                            ui.label(egui::RichText::new("⚠️").size(14.0));
+                                            self.icon_img(ui, "warning", "", 14.0);
                                             ui.colored_label(self.danger_color(), err);
                                         });
                                     });
@@ -2611,7 +3595,7 @@ impl Vault64App {
                                     .inner_margin(egui::vec2(12.0, 8.0))
                                     .show(ui, |ui| {
                                         ui.horizontal(|ui| {
-                                            ui.label(egui::RichText::new("✅").size(14.0));
+                                            self.icon_img(ui, "check", "", 14.0);
                                             ui.colored_label(self.success_color(), ok);
                                         });
                                     });
@@ -2660,7 +3644,7 @@ impl Vault64App {
                                     .inner_margin(egui::vec2(12.0, 8.0))
                                     .show(ui, |ui| {
                                         ui.horizontal(|ui| {
-                                            ui.label(egui::RichText::new("✅").size(14.0));
+                                            self.icon_img(ui, "check", "", 14.0);
                                             ui.colored_label(self.success_color(), ok);
                                         });
                                     });
@@ -2705,7 +3689,7 @@ impl Vault64App {
                                     .inner_margin(egui::vec2(12.0, 8.0))
                                     .show(ui, |ui| {
                                         ui.horizontal(|ui| {
-                                            ui.label(egui::RichText::new("⚠️").size(14.0));
+                                            self.icon_img(ui, "warning", "", 14.0);
                                             ui.colored_label(self.danger_color(), err);
                                         });
                                     });
@@ -2757,10 +3741,17 @@ impl Vault64App {
             self.download_app_update(asset);
         }
 
-        let top_bg = self.panel_bg();
+        let top_frame = egui::Frame::none()
+            .fill(self.panel_bg())
+            .stroke(if self.config.theme == AppTheme::LiquidGlass {
+                egui::Stroke::new(1.0_f32, egui::Color32::from_white_alpha(30))
+            } else {
+                egui::Stroke::NONE
+            })
+            .inner_margin(12.0);
 
         egui::TopBottomPanel::top("top_panel")
-            .frame(egui::Frame::none().fill(top_bg).inner_margin(12.0))
+            .frame(top_frame)
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     if let Some(ref icon) = self.app_icon_texture {
@@ -2782,32 +3773,38 @@ impl Vault64App {
                     ui.add_space(20.0);
 
                     if self.tab == LauncherTab::GameDetails || self.tab == LauncherTab::Settings {
-                        if ui
-                            .add(
-                                egui::Button::new(
-                                    egui::RichText::new("↩ Back")
-                                        .strong()
-                                        .color(self.text_color()),
-                                )
-                                .fill(egui::Color32::TRANSPARENT),
+                        let back_btn = if let Some(tex) = self.ui_icons.get("back") {
+                            egui::Button::image_and_text(
+                                egui::Image::new(tex).fit_to_exact_size(egui::vec2(16.0, 16.0)),
+                                egui::RichText::new("Back").strong().color(self.text_color()),
                             )
-                            .clicked()
-                        {
+                            .fill(egui::Color32::TRANSPARENT)
+                        } else {
+                            egui::Button::new(
+                                egui::RichText::new("Back").strong().color(self.text_color()),
+                            )
+                            .fill(egui::Color32::TRANSPARENT)
+                        };
+
+                        if ui.add(back_btn).clicked() {
                             self.change_tab(self.previous_tab);
                         }
 
                         if self.tab == LauncherTab::Settings {
                             ui.add_space(8.0);
-                            ui.label(
-                                egui::RichText::new("⚙ Settings")
-                                    .size(18.0)
-                                    .strong()
-                                    .color(self.text_color()),
-                            );
+                            ui.horizontal(|ui| {
+                                self.icon_img(ui, "settings", "", 18.0);
+                                ui.label(
+                                    egui::RichText::new("Settings")
+                                        .size(18.0)
+                                        .strong()
+                                        .color(self.text_color()),
+                                );
+                            });
                         }
                     } else {
                         if self
-                            .top_tab_button(ui, ctx, "🏪 Store", self.tab == LauncherTab::Store)
+                            .top_tab_button(ui, ctx, "store", "Store", self.tab == LauncherTab::Store)
                             .clicked()
                         {
                             self.change_tab(LauncherTab::Store);
@@ -2815,31 +3812,56 @@ impl Vault64App {
 
                         ui.add_space(8.0);
 
-                        let lib_label = format!("📚 Library ({})", self.config.library.len());
+                        let lib_label = format!("Library ({})", self.config.library.len());
                         if self
-                            .top_tab_button(
-                                ui,
-                                ctx,
-                                &lib_label,
-                                self.tab == LauncherTab::Library,
-                            )
+                            .top_tab_button(ui, ctx, "library", &lib_label, self.tab == LauncherTab::Library)
                             .clicked()
                         {
                             self.change_tab(LauncherTab::Library);
                         }
+
+                        ui.add_space(8.0);
+
+                        let friends_count = self.friends.iter().filter(|f| matches!(f.status, FriendStatus::Accepted)).count();
+                        let friends_incoming = self.friends.iter().filter(|f| matches!(f.status, FriendStatus::Incoming)).count();
+                        let friends_label = if friends_incoming > 0 {
+                            format!("Friends ({}+)", friends_incoming)
+                        } else {
+                            format!("Friends ({})", friends_count)
+                        };
+                        if self
+                            .top_tab_button(ui, ctx, "friends", &friends_label, self.tab == LauncherTab::Friends)
+                            .clicked()
+                        {
+                            self.change_tab(LauncherTab::Friends);
+                        }
                     }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui
-                            .add(
-                                egui::Button::new(
-                                    egui::RichText::new("🚪 Logout").color(self.subtle_text()),
-                                )
-                                .fill(egui::Color32::TRANSPARENT),
+                        let logout_btn = if let Some(tex) = self.ui_icons.get("logout") {
+                            egui::Button::image_and_text(
+                                egui::Image::new(tex).fit_to_exact_size(egui::vec2(16.0, 16.0)),
+                                egui::RichText::new("Logout").color(self.subtle_text()),
                             )
-                            .on_hover_text("Logout")
-                            .clicked()
-                        {
+                            .fill(egui::Color32::TRANSPARENT)
+                        } else {
+                            egui::Button::new(
+                                egui::RichText::new("Logout").color(self.subtle_text()),
+                            )
+                            .fill(egui::Color32::TRANSPARENT)
+                        };
+
+                        if ui.add(logout_btn).on_hover_text("Logout").clicked() {
+                            if !self.user_id.is_empty() && !self.access_token.is_empty() {
+                                let uid = self.user_id.clone();
+                                let token = self.access_token.clone();
+                                std::thread::spawn(move || {
+                                    let _ = supabase_set_currently_playing(&uid, &token, None);
+                                });
+                            }
+                            self.user_id.clear();
+                            self.access_token.clear();
+                            self.friends.clear();
                             self.config.remembered_username = None;
                             self.save_config();
                             self.state = AppState::Login;
@@ -2850,16 +3872,20 @@ impl Vault64App {
 
                         ui.add_space(6.0);
 
-                        if ui
-                            .add(
-                                egui::Button::new(
-                                    egui::RichText::new("⚙ Settings").color(self.subtle_text()),
-                                )
-                                .fill(egui::Color32::TRANSPARENT),
+                        let settings_btn = if let Some(tex) = self.ui_icons.get("settings") {
+                            egui::Button::image_and_text(
+                                egui::Image::new(tex).fit_to_exact_size(egui::vec2(16.0, 16.0)),
+                                egui::RichText::new("Settings").color(self.subtle_text()),
                             )
-                            .on_hover_text("Settings")
-                            .clicked()
-                        {
+                            .fill(egui::Color32::TRANSPARENT)
+                        } else {
+                            egui::Button::new(
+                                egui::RichText::new("Settings").color(self.subtle_text()),
+                            )
+                            .fill(egui::Color32::TRANSPARENT)
+                        };
+
+                        if ui.add(settings_btn).on_hover_text("Settings").clicked() {
                             if self.tab != LauncherTab::Settings {
                                 self.change_tab(LauncherTab::Settings);
                             }
@@ -2867,17 +3893,13 @@ impl Vault64App {
 
                         ui.add_space(10.0);
 
-                        let chip_bg = if self.is_dark() {
-                            egui::Color32::from_rgb(22, 25, 34)
-                        } else {
-                            egui::Color32::from_rgb(236, 240, 246)
-                        };
+                        let chip_bg = self.card_bg();
 
                         egui::Frame::none()
                             .fill(chip_bg)
                             .rounding(16.0)
                             .inner_margin(egui::vec2(10.0, 5.0))
-                            .stroke(egui::Stroke::new(1.0_f32, Self::fade(self.subtle_text(), 0.2)))
+                            .stroke(self.card_stroke(0.0))
                             .show(ui, |ui| {
                                 ui.horizontal(|ui| {
                                     
@@ -2906,7 +3928,7 @@ impl Vault64App {
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     if self.app_update_downloading {
-                        ui.label("↻ Launcher update:");
+                        ui.label("Launcher update:");
                         ui.add_sized(
                             [260.0, 18.0],
                             egui::ProgressBar::new(self.app_update_progress)
@@ -2916,7 +3938,7 @@ impl Vault64App {
                         ui.add_space(8.0);
                         ui.label(&self.app_update_status);
                     } else if self.is_downloading {
-                        ui.label("⬇ Installing:");
+                        ui.label("Installing:");
                         ui.add_sized(
                             [320.0, 18.0],
                             egui::ProgressBar::new(self.download_progress)
@@ -2946,7 +3968,17 @@ impl Vault64App {
                 });
             });
 
-        egui::CentralPanel::default().show(ctx, |ui| {
+        let central_frame = egui::Frame::none().fill(if self.config.theme == AppTheme::LiquidGlass {
+            egui::Color32::from_rgba_unmultiplied(10, 14, 24, 130)
+        } else {
+            self.panel_bg()
+        });
+
+        egui::CentralPanel::default().frame(central_frame).show(ctx, |ui| {
+            if self.config.theme == AppTheme::LiquidGlass {
+                Self::paint_liquid_backdrop(ui.painter(), ui.max_rect());
+            }
+
             let page_anim_id = egui::Id::new("page_transition_anim").with(self.tab_switch_counter);
             let anim = ctx.animate_value_with_time(page_anim_id, 1.0, 0.32);
 
@@ -2973,6 +4005,7 @@ impl Vault64App {
                 LauncherTab::Library => self.ui_library_view(ctx, &mut page_ui),
                 LauncherTab::GameDetails => self.ui_game_details_view(ctx, &mut page_ui),
                 LauncherTab::Settings => self.ui_settings_view(ctx, &mut page_ui),
+                LauncherTab::Friends => self.ui_friends_view(ctx, &mut page_ui),
             }
         });
     }
@@ -2981,6 +4014,7 @@ impl Vault64App {
         &mut self,
         ui: &mut egui::Ui,
         ctx: &egui::Context,
+        icon_name: &str,
         label: &str,
         active: bool,
     ) -> egui::Response {
@@ -2991,11 +4025,19 @@ impl Vault64App {
             self.subtle_text()
         };
 
-        let button =
-            egui::Button::new(egui::RichText::new(label).size(16.0).strong().color(text_col))
-                .fill(egui::Color32::TRANSPARENT);
-
-        let response = ui.add(button);
+        let response = if let Some(tex) = self.ui_icons.get(icon_name) {
+            let btn = egui::Button::image_and_text(
+                egui::Image::new(tex).fit_to_exact_size(egui::vec2(18.0, 18.0)),
+                egui::RichText::new(label).size(16.0).strong().color(text_col),
+            )
+            .fill(egui::Color32::TRANSPARENT);
+            ui.add(btn)
+        } else {
+            let button =
+                egui::Button::new(egui::RichText::new(label).size(16.0).strong().color(text_col))
+                    .fill(egui::Color32::TRANSPARENT);
+            ui.add(button)
+        };
 
         let hover = ctx.animate_bool(response.id.with("hover"), response.hovered());
         let selected = ctx.animate_bool(response.id.with("active"), active);
@@ -3112,18 +4154,24 @@ impl Vault64App {
 
                         ui.horizontal(|ui| {
                             if let Some(asset) = Self::find_update_asset(release) {
-                                if ui
-                                    .add_sized(
-                                        [170.0, 40.0],
-                                        egui::Button::new(
-                                            egui::RichText::new("⬇ Install update")
-                                                .strong()
-                                                .color(egui::Color32::WHITE),
-                                        )
-                                        .fill(accent),
+                                let update_btn = if let Some(tex) = self.ui_icons.get("download").or_else(|| self.ui_icons.get("update")) {
+                                    egui::Button::image_and_text(
+                                        egui::Image::new(tex).fit_to_exact_size(egui::vec2(16.0, 16.0)),
+                                        egui::RichText::new("Install update")
+                                            .strong()
+                                            .color(egui::Color32::WHITE),
                                     )
-                                    .clicked()
-                                {
+                                    .fill(accent)
+                                } else {
+                                    egui::Button::new(
+                                        egui::RichText::new("Install update")
+                                            .strong()
+                                            .color(egui::Color32::WHITE),
+                                    )
+                                    .fill(accent)
+                                };
+
+                                if ui.add_sized([170.0, 40.0], update_btn).clicked() {
                                     *app_update_to_download = Some(asset.clone());
                                 }
                             } else {
@@ -3154,7 +4202,7 @@ impl Vault64App {
 
     fn search_box(&mut self, ui: &mut egui::Ui, hint: &str) {
         ui.horizontal(|ui| {
-            ui.label(egui::RichText::new("🔍").size(16.0).color(self.subtle_text()));
+            self.icon_img(ui, "search", "", 16.0);
 
             let edit = egui::TextEdit::singleline(&mut self.search_query)
                 .hint_text(hint)
@@ -3165,8 +4213,14 @@ impl Vault64App {
             ui.add(edit);
 
             if !self.search_query.is_empty() {
+                let clear_btn = if let Some(tex) = self.ui_icons.get("clear").or_else(|| self.ui_icons.get("close")) {
+                    egui::Button::image(egui::Image::new(tex).fit_to_exact_size(egui::vec2(14.0, 14.0))).frame(false)
+                } else {
+                    egui::Button::new("X").frame(false)
+                };
+
                 if ui
-                    .add(egui::Button::new("✖").frame(false))
+                    .add(clear_btn)
                     .on_hover_text("Clear search")
                     .clicked()
                 {
@@ -3185,8 +4239,395 @@ impl Vault64App {
         });
     }
 
-    fn ui_store_view(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
-        let mut switch_to_details = None;
+    fn ui_friends_view(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
+        let accent = self.accent();
+        let text_col = self.text_color();
+        let subtle = self.subtle_text();
+        let card_bg = self.card_bg();
+
+        egui::ScrollArea::vertical()
+            .auto_shrink([false; 2])
+            .show(ui, |ui| {
+                ui.vertical_centered(|ui| {
+                    ui.add_space(20.0);
+                    ui.set_max_width(720.0);
+                    ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+
+                // ── Add friend card ──────────────────────────────────────────
+                egui::Frame::none()
+                    .fill(card_bg)
+                    .rounding(egui::Rounding::same(16.0))
+                    .stroke(self.card_stroke(0.0))
+                    .inner_margin(egui::Margin::symmetric(20.0, 16.0))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            self.icon_img(ui, "add_friend", "", 16.0);
+                            ui.add_space(4.0);
+                            ui.label(
+                                egui::RichText::new("Add a friend")
+                                    .strong()
+                                    .size(16.0)
+                                    .color(text_col),
+                            );
+                        });
+                        ui.add_space(10.0);
+                        ui.horizontal(|ui| {
+                            let input_w = (ui.available_width() - 155.0).max(160.0);
+                            let te = egui::TextEdit::singleline(&mut self.friends_add_username)
+                                .hint_text("Username…")
+                                .desired_width(input_w)
+                                .margin(egui::vec2(10.0, 7.0));
+                            ui.add(te);
+                            ui.add_space(8.0);
+                            let can_send = !self.friends_add_username.trim().is_empty()
+                                && !self.friends_pending_action
+                                && !self.access_token.is_empty();
+                            let send_clicked = ui
+                                .add_enabled_ui(can_send, |ui| {
+                                    Self::centered_icon_button(
+                                        ui,
+                                        self.ui_icons.get("add_friend").or_else(|| self.ui_icons.get("add")),
+                                        14.0,
+                                        egui::RichText::new("Send Invitation").color(egui::Color32::WHITE),
+                                        egui::vec2(142.0, 32.0),
+                                        Some(accent),
+                                        egui::Rounding::same(8.0),
+                                    )
+                                })
+                                .inner
+                                .clicked();
+                            if send_clicked {
+                                self.friends_pending_action = true;
+                                self.friends_add_status = None;
+                                let token = self.access_token.clone();
+                                let uid = self.user_id.clone();
+                                let target = self.friends_add_username.trim().to_string();
+                                let tx = self.tx.clone();
+                                std::thread::spawn(move || {
+                                    let res = supabase_send_friend_request(&uid, &token, &target);
+                                    let _ = tx.send(AppMsg::FriendRequestSent(res));
+                                });
+                            }
+                        });
+                        ui.add_space(4.0);
+                        if let Some((is_err, msg)) = &self.friends_add_status {
+                            let col = if *is_err {
+                                egui::Color32::from_rgb(220, 60, 60)
+                            } else {
+                                egui::Color32::from_rgb(50, 200, 100)
+                            };
+                            ui.label(egui::RichText::new(msg).color(col).size(13.0));
+                        }
+                    });
+
+                ui.add_space(14.0);
+
+                // ── Error / loading banner ────────────────────────────────────
+                if self.friends_loading {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(egui::RichText::new("Loading friends…").color(subtle));
+                    });
+                    return;
+                }
+
+                if let Some(err) = &self.friends_error.clone() {
+                    egui::Frame::none()
+                        .fill(egui::Color32::from_rgb(80, 20, 20))
+                        .rounding(egui::Rounding::same(10.0))
+                        .inner_margin(egui::Margin::symmetric(16.0, 10.0))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                self.icon_img(ui, "warning", "", 14.0);
+                                ui.label(
+                                    egui::RichText::new(format!("Error: {}", err))
+                                        .color(egui::Color32::from_rgb(255, 120, 120))
+                                        .size(13.0),
+                                );
+                            });
+                        });
+                    ui.add_space(10.0);
+                }
+
+                // Segregate friends list
+                let incoming: Vec<_> = self.friends.iter()
+                    .filter(|f| matches!(f.status, FriendStatus::Incoming))
+                    .cloned()
+                    .collect();
+                let accepted: Vec<_> = self.friends.iter()
+                    .filter(|f| matches!(f.status, FriendStatus::Accepted))
+                    .cloned()
+                    .collect();
+                let pending: Vec<_> = self.friends.iter()
+                    .filter(|f| matches!(f.status, FriendStatus::Pending))
+                    .cloned()
+                    .collect();
+
+                // ── Incoming requests ─────────────────────────────────────────
+                if !incoming.is_empty() {
+                    ui.horizontal(|ui| {
+                        self.icon_img(ui, "notification", "", 15.0);
+                        ui.label(
+                            egui::RichText::new(format!("Invitations ({}):", incoming.len()))
+                                .strong()
+                                .size(15.0)
+                                .color(text_col),
+                        );
+                    });
+                    ui.add_space(6.0);
+                    for entry in &incoming {
+                        let entry = entry.clone();
+                        egui::Frame::none()
+                            .fill(card_bg)
+                            .rounding(egui::Rounding::same(10.0))
+                            .stroke(self.card_stroke(0.0))
+                            .inner_margin(egui::Margin::symmetric(16.0, 10.0))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    self.icon_img(ui, "user", "", 15.0);
+                                    ui.add_space(4.0);
+                                    ui.label(
+                                        egui::RichText::new(format!("{}", entry.username))
+                                            .size(15.0)
+                                            .color(text_col),
+                                    );
+                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                        let btn_dec = if let Some(tex) = self.ui_icons.get("decline") {
+                                            egui::Button::image_and_text(
+                                                egui::Image::new(tex).fit_to_exact_size(egui::vec2(14.0, 14.0)),
+                                                egui::RichText::new("Decline").color(egui::Color32::WHITE),
+                                            )
+                                            .fill(egui::Color32::from_rgb(180, 40, 40))
+                                            .rounding(egui::Rounding::same(7.0))
+                                        } else {
+                                            egui::Button::new(
+                                                egui::RichText::new("Decline").color(egui::Color32::WHITE),
+                                            )
+                                            .fill(egui::Color32::from_rgb(180, 40, 40))
+                                            .rounding(egui::Rounding::same(7.0))
+                                        };
+                                        if ui.add_enabled(!self.friends_pending_action, btn_dec).clicked() {
+                                            self.friends_pending_action = true;
+                                            let token = self.access_token.clone();
+                                            let fid = entry.friendship_id.clone();
+                                            let tx2 = self.tx.clone();
+                                            std::thread::spawn(move || {
+                                                let res = supabase_remove_friend(&token, &fid);
+                                                let _ = tx2.send(AppMsg::FriendActionDone(res));
+                                            });
+                                        }
+                                        ui.add_space(6.0);
+                                        let btn_acc = if let Some(tex) = self.ui_icons.get("accept") {
+                                            egui::Button::image_and_text(
+                                                egui::Image::new(tex).fit_to_exact_size(egui::vec2(14.0, 14.0)),
+                                                egui::RichText::new("Accept").color(egui::Color32::WHITE),
+                                            )
+                                            .fill(egui::Color32::from_rgb(30, 160, 80))
+                                            .rounding(egui::Rounding::same(7.0))
+                                        } else {
+                                            egui::Button::new(
+                                                egui::RichText::new("Accept").color(egui::Color32::WHITE),
+                                            )
+                                            .fill(egui::Color32::from_rgb(30, 160, 80))
+                                            .rounding(egui::Rounding::same(7.0))
+                                        };
+                                        if ui.add_enabled(!self.friends_pending_action, btn_acc).clicked() {
+                                            self.friends_pending_action = true;
+                                            let token = self.access_token.clone();
+                                            let fid = entry.friendship_id.clone();
+                                            let tx2 = self.tx.clone();
+                                            std::thread::spawn(move || {
+                                                let res = supabase_update_friendship(&token, &fid, "accepted");
+                                                let _ = tx2.send(AppMsg::FriendActionDone(res));
+                                            });
+                                        }
+                                    });
+                                });
+                            });
+                        ui.add_space(6.0);
+                    }
+                    ui.add_space(10.0);
+                }
+
+                // ── Friends list ──────────────────────────────────────────────
+                ui.horizontal(|ui| {
+                    self.icon_img(ui, "friends", "", 15.0);
+                    ui.label(
+                        egui::RichText::new(format!("Friends ({}):", accepted.len()))
+                            .strong()
+                            .size(15.0)
+                            .color(text_col),
+                    );
+                });
+                ui.add_space(6.0);
+                if accepted.is_empty() {
+                    ui.label(egui::RichText::new("No friends yet. Send an invitation!").color(subtle));
+                } else {
+                    for entry in &accepted {
+                        let entry = entry.clone();
+                        egui::Frame::none()
+                            .fill(card_bg)
+                            .rounding(egui::Rounding::same(12.0))
+                            .stroke(self.card_stroke(0.0))
+                            .inner_margin(egui::Margin::symmetric(16.0, 12.0))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    self.icon_img(ui, "user", "", 15.0);
+                                    ui.add_space(4.0);
+                                    ui.label(
+                                        egui::RichText::new(format!("{}", entry.username))
+                                            .size(15.0)
+                                            .strong()
+                                            .color(text_col),
+                                    );
+                                    ui.add_space(8.0);
+                                    if let Some(game) = &entry.currently_playing {
+                                        egui::Frame::none()
+                                            .fill(egui::Color32::from_rgba_premultiplied(20, 140, 60, 45))
+                                            .rounding(egui::Rounding::same(6.0))
+                                            .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(50, 205, 100)))
+                                            .inner_margin(egui::Margin::symmetric(8.0, 3.0))
+                                            .show(ui, |ui| {
+                                                ui.horizontal(|ui| {
+                                                    self.icon_img(ui, "gamepad", "", 12.0);
+                                                    ui.add_space(3.0);
+                                                    ui.label(
+                                                        egui::RichText::new(format!("Playing: {}", game))
+                                                            .size(12.0)
+                                                            .color(egui::Color32::from_rgb(70, 235, 130))
+                                                            .strong(),
+                                                    );
+                                                });
+                                            });
+                                    } else {
+                                        ui.horizontal(|ui| {
+                                            self.icon_img(ui, "idle", "", 12.0);
+                                            ui.add_space(3.0);
+                                            ui.label(
+                                                egui::RichText::new("In Launcher / Idle")
+                                                    .size(12.0)
+                                                    .color(subtle),
+                                            );
+                                        });
+                                    }
+
+                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                        let btn_rm = if let Some(tex) = self.ui_icons.get("remove").or_else(|| self.ui_icons.get("trash")) {
+                                            egui::Button::image_and_text(
+                                                egui::Image::new(tex).fit_to_exact_size(egui::vec2(14.0, 14.0)),
+                                                egui::RichText::new("Remove").color(egui::Color32::WHITE),
+                                            )
+                                            .fill(egui::Color32::from_rgb(80, 30, 30))
+                                            .rounding(egui::Rounding::same(7.0))
+                                        } else {
+                                            egui::Button::new(
+                                                egui::RichText::new("Remove").color(egui::Color32::WHITE),
+                                            )
+                                            .fill(egui::Color32::from_rgb(80, 30, 30))
+                                            .rounding(egui::Rounding::same(7.0))
+                                        };
+                                        if ui.add_enabled(!self.friends_pending_action, btn_rm).clicked() {
+                                            self.friends_pending_action = true;
+                                            let token = self.access_token.clone();
+                                            let fid = entry.friendship_id.clone();
+                                            let tx2 = self.tx.clone();
+                                            std::thread::spawn(move || {
+                                                let res = supabase_remove_friend(&token, &fid);
+                                                let _ = tx2.send(AppMsg::FriendActionDone(res));
+                                            });
+                                        }
+                                    });
+                                });
+                            });
+                        ui.add_space(6.0);
+                    }
+                }
+
+                ui.add_space(14.0);
+
+                // ── Sent pending requests ─────────────────────────────────────
+                if !pending.is_empty() {
+                    ui.horizontal(|ui| {
+                        self.icon_img(ui, "pending", "", 15.0);
+                        ui.label(
+                            egui::RichText::new(format!("Pending Invitations ({}):", pending.len()))
+                                .strong()
+                                .size(15.0)
+                                .color(text_col),
+                        );
+                    });
+                    ui.add_space(6.0);
+                    for entry in &pending {
+                        let entry = entry.clone();
+                        egui::Frame::none()
+                            .fill(card_bg)
+                            .rounding(egui::Rounding::same(10.0))
+                            .stroke(self.card_stroke(0.0))
+                            .inner_margin(egui::Margin::symmetric(16.0, 10.0))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    self.icon_img(ui, "user", "", 15.0);
+                                    ui.add_space(4.0);
+                                    ui.label(
+                                        egui::RichText::new(format!("{} (waiting…)", entry.username))
+                                            .size(15.0)
+                                            .color(subtle),
+                                    );
+                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                        let btn_cancel = egui::Button::new(
+                                            egui::RichText::new("Cancel").color(egui::Color32::WHITE),
+                                        )
+                                        .fill(egui::Color32::from_rgb(80, 60, 20))
+                                        .rounding(egui::Rounding::same(7.0));
+                                        if ui.add_enabled(!self.friends_pending_action, btn_cancel).clicked() {
+                                            self.friends_pending_action = true;
+                                            let token = self.access_token.clone();
+                                            let fid = entry.friendship_id.clone();
+                                            let tx2 = self.tx.clone();
+                                            std::thread::spawn(move || {
+                                                let res = supabase_remove_friend(&token, &fid);
+                                                let _ = tx2.send(AppMsg::FriendActionDone(res));
+                                            });
+                                        }
+                                    });
+                                });
+                            });
+                        ui.add_space(6.0);
+                    }
+                }
+
+                ui.add_space(10.0);
+
+                // ── Refresh button ────────────────────────────────────────────
+                ui.horizontal(|ui| {
+                    let refresh_btn = if let Some(tex) = self.ui_icons.get("refresh") {
+                        egui::Button::image_and_text(
+                            egui::Image::new(tex).fit_to_exact_size(egui::vec2(14.0, 14.0)),
+                            egui::RichText::new("Refresh").color(subtle),
+                        )
+                        .fill(egui::Color32::TRANSPARENT)
+                    } else {
+                        egui::Button::new(egui::RichText::new("Refresh").color(subtle))
+                            .fill(egui::Color32::TRANSPARENT)
+                    };
+
+                    if ui
+                        .add_enabled(!self.friends_loading, refresh_btn)
+                        .clicked()
+                    {
+                        self.fetch_friends();
+                    }
+                });
+                ui.add_space(20.0);
+                    });
+                });
+            });
+
+        // Suppress unused variable warning
+        let _ = ctx;
+    }
+
+    fn ui_store_view(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {        let mut switch_to_details = None;
         let mut pending_add = None;
         let mut retry_fetch = false;
         let mut clear_search = false;
@@ -3208,7 +4649,7 @@ impl Vault64App {
                     .inner_margin(egui::Margin::symmetric(14.0, 10.0))
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
-                            ui.label(egui::RichText::new("⚠️").size(16.0));
+                            self.icon_img(ui, "warning", "", 16.0);
                             ui.label(
                                 egui::RichText::new(warning)
                                     .color(if self.is_dark() {
@@ -3219,7 +4660,7 @@ impl Vault64App {
                                     .size(13.0),
                             );
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if ui.button(egui::RichText::new("🔄 Refresh").size(12.0)).clicked() {
+                                if ui.button(egui::RichText::new("Refresh").size(12.0)).clicked() {
                                     retry_fetch = true;
                                 }
                             });
@@ -3247,7 +4688,7 @@ impl Vault64App {
                     if let Some(err) = fetch_error {
                         ui.vertical_centered(|ui| {
                             ui.add_space(80.0);
-                            ui.label(egui::RichText::new("⚠️").size(40.0));
+                            self.icon_img(ui, "warning", "", 40.0);
                             ui.colored_label(
                                 self.danger_color(),
                                 format!("GitHub API is currently busy: {}", err),
@@ -3268,7 +4709,7 @@ impl Vault64App {
                             if items.is_empty() {
                                 ui.vertical_centered(|ui| {
                                     ui.add_space(80.0);
-                                    ui.label(egui::RichText::new("🕹️").size(42.0));
+                                    self.icon_img(ui, "game", "", 42.0);
 
                                     if query.is_empty() {
                                         ui.label("No games found.");
@@ -3285,10 +4726,9 @@ impl Vault64App {
                             for (card_index, (release_index, release)) in
                                 items.iter().enumerate()
                             {
-                                let game_name = release
-                                    .name
-                                    .clone()
-                                    .unwrap_or_else(|| release.tag_name.clone());
+                                let meta = Self::release_metadata(release);
+                                let game_name = Self::release_title(release);
+                                let game_desc = Self::release_description(release);
 
                                 let safe_name = Self::safe_name(&game_name);
                                 let in_library = self.config.library.contains(&safe_name);
@@ -3368,52 +4808,67 @@ impl Vault64App {
                                             ui.add_space(12.0);
 
                                             ui.vertical(|ui| {
-                                                let title_response = ui.add(egui::Link::new(
-                                                    egui::RichText::new(&game_name)
-                                                        .size(21.0)
-                                                        .strong()
-                                                        .color(Self::fade(
-                                                            self.text_color(),
-                                                            alpha,
-                                                        )),
-                                                ));
+                                                ui.horizontal(|ui| {
+                                                    let title_response = ui.add(egui::Link::new(
+                                                        egui::RichText::new(&game_name)
+                                                            .size(21.0)
+                                                            .strong()
+                                                            .color(Self::fade(
+                                                                self.text_color(),
+                                                                alpha,
+                                                            )),
+                                                    ));
 
-                                                if title_response
-                                                    .on_hover_text("View game details")
-                                                    .clicked()
-                                                {
-                                                    switch_to_details = Some(*release_index);
-                                                }
+                                                    if title_response
+                                                        .on_hover_text("View game details")
+                                                        .clicked()
+                                                    {
+                                                        switch_to_details = Some(*release_index);
+                                                    }
 
-                                                if let Some(body) = &release.body {
-                                                    if !body.trim().is_empty() {
-                                                        let snippet: String = body
-                                                            .lines()
-                                                            .next()
-                                                            .unwrap_or("")
-                                                            .chars()
-                                                            .take(90)
-                                                            .collect();
+                                                    if let Some(ref m) = meta {
+                                                        let mut parts = Vec::new();
+                                                        if let Some(ref v) = m.version {
+                                                            if !v.trim().is_empty() {
+                                                                parts.push(v.trim().to_string());
+                                                            }
+                                                        }
+                                                        if let Some(ref p) = m.publisher {
+                                                            if !p.trim().is_empty() {
+                                                                parts.push(format!("by {}", p.trim()));
+                                                            }
+                                                        }
+                                                        if !parts.is_empty() {
+                                                            ui.add_space(6.0);
+                                                            ui.label(
+                                                                egui::RichText::new(parts.join("  •  "))
+                                                                    .size(12.0)
+                                                                    .color(Self::fade(
+                                                                        self.subtle_text(),
+                                                                        alpha,
+                                                                    )),
+                                                            );
+                                                        }
+                                                    }
+                                                });
 
-                                                        ui.label(
-                                                            egui::RichText::new(format!(
-                                                                "{}...",
-                                                                snippet
-                                                            ))
+                                                if let Some(ref body) = game_desc {
+                                                    let first_line = body.lines().next().unwrap_or("").trim();
+                                                    let char_count = first_line.chars().count();
+                                                    let snippet: String = first_line.chars().take(90).collect();
+                                                    let display = if char_count > 90 {
+                                                        format!("{}...", snippet)
+                                                    } else {
+                                                        snippet
+                                                    };
+
+                                                    ui.label(
+                                                        egui::RichText::new(display)
                                                             .color(Self::fade(
                                                                 self.subtle_text(),
                                                                 alpha,
                                                             )),
-                                                        );
-                                                    } else {
-                                                        ui.label(
-                                                            egui::RichText::new(&release.tag_name)
-                                                                .color(Self::fade(
-                                                                    self.subtle_text(),
-                                                                    alpha,
-                                                                )),
-                                                        );
-                                                    }
+                                                    );
                                                 } else {
                                                     ui.label(
                                                         egui::RichText::new(&release.tag_name)
@@ -3438,38 +4893,65 @@ impl Vault64App {
                                                             );
                                                             ui.add_space(8.0);
                                                         }
-                                                        ui.label(
-                                                            egui::RichText::new("✔ In Library")
-                                                                .strong()
-                                                                .color(Self::fade(
-                                                                    self.success_color(),
-                                                                    alpha,
-                                                                )),
+                                                        let label_text: egui::WidgetText = egui::RichText::new("In Library")
+                                                            .strong()
+                                                            .color(Self::fade(self.success_color(), alpha))
+                                                            .into();
+                                                        let galley = label_text.into_galley(
+                                                            ui,
+                                                            Some(egui::TextWrapMode::Extend),
+                                                            f32::INFINITY,
+                                                            egui::TextStyle::Body,
                                                         );
-                                                    } else if ui
-                                                        .add_sized(
-                                                            [130.0, 38.0],
-                                                            egui::Button::new(
-                                                                egui::RichText::new(
-                                                                    "➕ Add to Library",
-                                                                )
-                                                                .size(13.0),
+                                                        let icon_sz = 18.0;
+                                                        let gap = 6.0;
+                                                        let total_w = icon_sz + gap + galley.size().x;
+                                                        let total_h = icon_sz.max(galley.size().y);
+                                                        let (badge_rect, _) = ui.allocate_exact_size(
+                                                            egui::vec2(total_w, total_h),
+                                                            egui::Sense::hover(),
+                                                        );
+                                                        if let Some(tex) = self.ui_icons.get("check") {
+                                                            let icon_rect = egui::Rect::from_center_size(
+                                                                egui::pos2(badge_rect.left() + icon_sz * 0.5, badge_rect.center().y),
+                                                                egui::vec2(icon_sz, icon_sz),
+                                                            );
+                                                            egui::Image::new(tex)
+                                                                .tint(egui::Color32::from_white_alpha((255.0 * alpha) as u8))
+                                                                .paint_at(ui, icon_rect);
+                                                        }
+                                                        ui.painter().galley(
+                                                            egui::pos2(
+                                                                badge_rect.left() + icon_sz + gap,
+                                                                badge_rect.center().y - galley.size().y * 0.5,
                                                             ),
-                                                        )
-                                                        .clicked()
-                                                    {
-                                                        pending_add = Some(safe_name.clone());
+                                                            galley,
+                                                            Self::fade(self.success_color(), alpha),
+                                                        );
+                                                    } else {
+                                                        let add_resp = Self::centered_icon_button(
+                                                            ui,
+                                                            self.ui_icons.get("add"),
+                                                            15.0,
+                                                            egui::RichText::new("Add to Library").size(13.0),
+                                                            egui::vec2(136.0, 38.0),
+                                                            None,
+                                                            egui::Rounding::same(12.0),
+                                                        );
+                                                        if add_resp.clicked() {
+                                                            pending_add = Some(safe_name.clone());
+                                                        }
                                                     }
 
                                                     ui.add_space(8.0);
 
                                                     if ui
-                                                        .add_sized(
-                                                            [90.0, 38.0],
+                                                        .add(
                                                             egui::Button::new(
                                                                 egui::RichText::new("Details")
                                                                     .size(13.0),
-                                                            ),
+                                                            )
+                                                            .min_size(egui::vec2(84.0, 38.0)),
                                                         )
                                                         .clicked()
                                                     {
@@ -3480,7 +4962,7 @@ impl Vault64App {
                                         });
                                     });
 
-                                self.paint_aero_glass(ui.painter(), draw_rect, hover);
+                                self.paint_liquid_glass(ui.painter(), draw_rect, hover);
 
                                 ui.add_space(12.0);
                             }
@@ -3539,7 +5021,7 @@ impl Vault64App {
                     .inner_margin(egui::Margin::symmetric(14.0, 10.0))
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
-                            ui.label(egui::RichText::new("⚠️").size(16.0));
+                            self.icon_img(ui, "warning", "", 16.0);
                             ui.label(
                                 egui::RichText::new(warning)
                                     .color(if self.is_dark() {
@@ -3560,10 +5042,7 @@ impl Vault64App {
             let mut items: Vec<(usize, GithubRelease)> = Vec::new();
             if let Some(releases) = &self.releases {
                 for (idx, release) in releases.iter().enumerate() {
-                    let name = release
-                        .name
-                        .clone()
-                        .unwrap_or_else(|| release.tag_name.clone());
+                    let name = Self::release_title(release);
                     let safe = Self::safe_name(&name);
 
                     if library.contains(&safe) && Self::matches_release(release, &query) {
@@ -3574,8 +5053,8 @@ impl Vault64App {
             // Also ensure any library games not matched in releases are still shown
             for safe in &library {
                 let found = items.iter().any(|(_, r)| {
-                    let n = r.name.as_ref().unwrap_or(&r.tag_name);
-                    Self::safe_name(n) == *safe
+                    let n = Self::release_title(r);
+                    Self::safe_name(&n) == *safe
                 });
                 if !found && (query.is_empty() || safe.to_lowercase().contains(&query)) {
                     items.push((
@@ -3597,7 +5076,7 @@ impl Vault64App {
                     if items.is_empty() {
                         ui.vertical_centered(|ui| {
                             ui.add_space(80.0);
-                            ui.label(egui::RichText::new("📚").size(42.0));
+                            ui.label(egui::RichText::new("").size(42.0));
 
                             if !query.is_empty() {
                                 ui.label("No library results for this search.");
@@ -3623,10 +5102,7 @@ impl Vault64App {
                             for (card_index, (release_index, release)) in
                                 items.iter().enumerate()
                             {
-                                let game_name = release
-                                    .name
-                                    .clone()
-                                    .unwrap_or_else(|| release.tag_name.clone());
+                                let game_name = Self::release_title(release);
 
                                 let safe_name = Self::safe_name(&game_name);
                                 let target_dir = self.games_dir.join(&safe_name);
@@ -3781,33 +5257,35 @@ impl Vault64App {
                                                                 )
                                                                 .fill(egui::Color32::from_rgb(40, 140, 70)),
                                                             );
-                                                        } else if ui
-                                                            .add_sized(
-                                                                [110.0, 38.0],
-                                                                egui::Button::new(
-                                                                    egui::RichText::new("▶ Play")
-                                                                        .strong()
-                                                                        .color(
-                                                                            egui::Color32::from_rgb(
-                                                                                8, 25, 12,
-                                                                            ),
-                                                                        ),
-                                                                )
-                                                                .fill(self.success_color()),
-                                                            )
-                                                            .clicked()
-                                                        {
-                                                            pending_launch =
-                                                                Some((target_dir.clone(), safe_name.clone()));
+                                                        } else {
+                                                            let play_resp = Self::centered_icon_button(
+                                                                ui,
+                                                                self.ui_icons.get("play"),
+                                                                15.0,
+                                                                egui::RichText::new("Play")
+                                                                    .strong()
+                                                                    .color(egui::Color32::from_rgb(8, 25, 12)),
+                                                                egui::vec2(96.0, 38.0),
+                                                                Some(self.success_color()),
+                                                                egui::Rounding::same(12.0),
+                                                            );
+                                                            if play_resp.clicked() {
+                                                                pending_launch = Some((target_dir.clone(), safe_name.clone()));
+                                                            }
                                                         }
 
                                                         ui.add_space(6.0);
 
-                                                        if ui
-                                                            .add_sized(
-                                                                [38.0, 38.0],
-                                                                egui::Button::new("📁"),
-                                                            )
+                                                        let folder_resp = Self::centered_icon_button(
+                                                            ui,
+                                                            self.ui_icons.get("folder"),
+                                                            18.0,
+                                                            if self.ui_icons.contains_key("folder") { "" } else { "Open" },
+                                                            egui::vec2(38.0, 38.0),
+                                                            None,
+                                                            egui::Rounding::same(12.0),
+                                                        );
+                                                        if folder_resp
                                                             .on_hover_text("Open game folder")
                                                             .clicked()
                                                         {
@@ -3821,18 +5299,16 @@ impl Vault64App {
                                                         ui.add_enabled_ui(
                                                             !self.is_downloading,
                                                             |ui| {
-                                                                if ui
-                                                                    .add_sized(
-                                                                        [120.0, 38.0],
-                                                                        egui::Button::new(
-                                                                            egui::RichText::new(
-                                                                                "⬇ Download",
-                                                                            )
-                                                                            .size(14.0),
-                                                                        ),
-                                                                    )
-                                                                    .clicked()
-                                                                {
+                                                                let dl_resp = Self::centered_icon_button(
+                                                                    ui,
+                                                                    self.ui_icons.get("download"),
+                                                                    15.0,
+                                                                    egui::RichText::new("Download").size(14.0),
+                                                                    egui::vec2(118.0, 38.0),
+                                                                    None,
+                                                                    egui::Rounding::same(12.0),
+                                                                );
+                                                                if dl_resp.clicked() {
                                                                     pending_download = Some((
                                                                         asset.clone(),
                                                                         game_name.clone(),
@@ -3863,11 +5339,17 @@ impl Vault64App {
 
                                                     ui.add_space(6.0);
 
-                                                    if ui
-                                                        .add_sized(
-                                                            [38.0, 38.0],
-                                                            egui::Button::new("🗑"),
-                                                        )
+                                                    let trash_icon = self.ui_icons.get("trash").or_else(|| self.ui_icons.get("remove"));
+                                                    let trash_resp = Self::centered_icon_button(
+                                                        ui,
+                                                        trash_icon,
+                                                        18.0,
+                                                        if trash_icon.is_some() { "" } else { "Remove" },
+                                                        egui::vec2(38.0, 38.0),
+                                                        None,
+                                                        egui::Rounding::same(12.0),
+                                                    );
+                                                    if trash_resp
                                                         .on_hover_text("Remove from library")
                                                         .clicked()
                                                     {
@@ -3878,7 +5360,7 @@ impl Vault64App {
                                         });
                                     });
 
-                                self.paint_aero_glass(ui.painter(), draw_rect, hover);
+                                self.paint_liquid_glass(ui.painter(), draw_rect, hover);
 
                                 ui.add_space(12.0);
                             }
@@ -3933,10 +5415,9 @@ impl Vault64App {
                 ui.add_space(18.0);
 
                 if let Some(release) = release_opt_clone {
-                    let game_name = release
-                        .name
-                        .clone()
-                        .unwrap_or_else(|| release.tag_name.clone());
+                    let meta = Self::release_metadata(&release);
+                    let game_name = Self::release_title(&release);
+                    let game_desc = Self::release_description(&release);
 
                     let safe_name = Self::safe_name(&game_name);
                     let target_dir = self.games_dir.join(&safe_name);
@@ -3980,6 +5461,28 @@ impl Vault64App {
                                     );
 
                                     ui.add_space(4.0);
+
+                                    if let Some(ref m) = meta {
+                                        let mut meta_parts = Vec::new();
+                                        if let Some(ref p) = m.publisher {
+                                            if !p.trim().is_empty() {
+                                                meta_parts.push(format!("Publisher: {}", p.trim()));
+                                            }
+                                        }
+                                        if let Some(ref v) = m.version {
+                                            if !v.trim().is_empty() {
+                                                meta_parts.push(format!("Version: {}", v.trim()));
+                                            }
+                                        }
+                                        if !meta_parts.is_empty() {
+                                            ui.label(
+                                                egui::RichText::new(meta_parts.join("   •   "))
+                                                    .size(13.0)
+                                                    .color(Self::fade(self.subtle_text(), alpha)),
+                                            );
+                                            ui.add_space(4.0);
+                                        }
+                                    }
 
                                     let is_active = self.active_games.contains(&safe_name);
                                     let playtime_secs = self.config.playtime.get(&safe_name).copied().unwrap_or(0);
@@ -4032,28 +5535,36 @@ impl Vault64App {
                                                         )
                                                         .fill(egui::Color32::from_rgb(40, 140, 70)),
                                                     );
-                                                } else if ui
-                                                    .add_sized(
-                                                        [160.0, 44.0],
-                                                        egui::Button::new(
-                                                            egui::RichText::new("▶ Play")
-                                                                .size(18.0)
-                                                                .strong()
-                                                                .color(egui::Color32::from_rgb(
-                                                                    8, 25, 12,
-                                                                )),
-                                                        )
-                                                        .fill(self.success_color()),
-                                                    )
-                                                    .clicked()
-                                                {
-                                                    pending_launch = Some((target_dir.clone(), safe_name.clone()));
+                                                } else {
+                                                    let play_resp = Self::centered_icon_button(
+                                                        ui,
+                                                        self.ui_icons.get("play"),
+                                                        17.0,
+                                                        egui::RichText::new("Play")
+                                                            .size(18.0)
+                                                            .strong()
+                                                            .color(egui::Color32::from_rgb(8, 25, 12)),
+                                                        egui::vec2(130.0, 44.0),
+                                                        Some(self.success_color()),
+                                                        egui::Rounding::same(12.0),
+                                                    );
+                                                    if play_resp.clicked() {
+                                                        pending_launch = Some((target_dir.clone(), safe_name.clone()));
+                                                    }
                                                 }
 
                                                 ui.add_space(8.0);
 
-                                                if ui
-                                                    .add_sized([44.0, 44.0], egui::Button::new("📁"))
+                                                let folder_resp = Self::centered_icon_button(
+                                                    ui,
+                                                    self.ui_icons.get("folder"),
+                                                    19.0,
+                                                    if self.ui_icons.contains_key("folder") { "" } else { "Open" },
+                                                    egui::vec2(44.0, 44.0),
+                                                    None,
+                                                    egui::Rounding::same(12.0),
+                                                );
+                                                if folder_resp
                                                     .on_hover_text("Open game folder")
                                                     .clicked()
                                                 {
@@ -4065,17 +5576,16 @@ impl Vault64App {
                                                 })
                                             {
                                                 ui.add_enabled_ui(!self.is_downloading, |ui| {
-                                                    if ui
-                                                        .add_sized(
-                                                            [160.0, 44.0],
-                                                            egui::Button::new(
-                                                                egui::RichText::new("⬇ Install")
-                                                                    .size(17.0)
-                                                                    .strong(),
-                                                            ),
-                                                        )
-                                                        .clicked()
-                                                    {
+                                                    let inst_resp = Self::centered_icon_button(
+                                                        ui,
+                                                        self.ui_icons.get("download"),
+                                                        16.0,
+                                                        egui::RichText::new("Install").size(16.0).strong(),
+                                                        egui::vec2(124.0, 44.0),
+                                                        None,
+                                                        egui::Rounding::same(12.0),
+                                                    );
+                                                    if inst_resp.clicked() {
                                                         pending_download = Some((
                                                             asset.clone(),
                                                             game_name.clone(),
@@ -4095,22 +5605,27 @@ impl Vault64App {
                                             ui.add_space(8.0);
 
                                             if ui
-                                                .add_sized(
-                                                    [140.0, 44.0],
-                                                    egui::Button::new("Remove from Library"),
+                                                .add(
+                                                    egui::Button::new("Remove from Library")
+                                                        .min_size(egui::vec2(150.0, 44.0)),
                                                 )
                                                 .clicked()
                                             {
                                                 remove_from_library = true;
                                             }
-                                        } else if ui
-                                            .add_sized(
-                                                [160.0, 44.0],
-                                                egui::Button::new("➕ Add to Library"),
-                                            )
-                                            .clicked()
-                                        {
-                                            add_to_library = true;
+                                        } else {
+                                            let add_lib_resp = Self::centered_icon_button(
+                                                ui,
+                                                self.ui_icons.get("add"),
+                                                16.0,
+                                                egui::RichText::new("Add to Library").size(14.0),
+                                                egui::vec2(148.0, 44.0),
+                                                None,
+                                                egui::Rounding::same(12.0),
+                                            );
+                                            if add_lib_resp.clicked() {
+                                                add_to_library = true;
+                                            }
                                         }
                                     },
                                 );
@@ -4129,7 +5644,7 @@ impl Vault64App {
 
                             ui.add_space(12.0);
 
-                            if let Some(body) = &release.body {
+                            if let Some(ref body) = game_desc {
                                 egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
                                     ui.label(
                                         egui::RichText::new(body)
@@ -4146,7 +5661,7 @@ impl Vault64App {
                             }
                         });
 
-                    self.paint_aero_glass(ui.painter(), hero_resp.response.rect, 0.0);
+                    self.paint_liquid_glass(ui.painter(), hero_resp.response.rect, 0.0);
                 } else {
                     ui.vertical_centered(|ui| {
                         ui.add_space(80.0);
@@ -4157,10 +5672,7 @@ impl Vault64App {
 
         if add_to_library {
             if let Some(release) = release_opt.clone() {
-                let game_name = release
-                    .name
-                    .clone()
-                    .unwrap_or_else(|| release.tag_name.clone());
+                let game_name = Self::release_title(&release);
 
                 let safe_name = Self::safe_name(&game_name);
 
@@ -4173,10 +5685,7 @@ impl Vault64App {
 
         if remove_from_library {
             if let Some(release) = release_opt.clone() {
-                let game_name = release
-                    .name
-                    .clone()
-                    .unwrap_or_else(|| release.tag_name.clone());
+                let game_name = Self::release_title(&release);
 
                 let safe_name = Self::safe_name(&game_name);
 
@@ -4296,16 +5805,22 @@ impl Vault64App {
                     ui.horizontal(|ui| {
                         let gen_active = self.settings_subtab == SettingsSubTab::General;
                         let gen_anim = ctx.animate_bool(ui.id().with("set_gen_sub"), gen_active);
-                        let gen_btn = egui::Button::new(
-                            egui::RichText::new("⚙ General")
-                                .size(15.0)
-                                .strong()
-                                .color(if gen_active {
-                                    self.text_color()
-                                } else {
-                                    self.subtle_text()
-                                }),
-                        )
+                        let gen_text = egui::RichText::new("General")
+                            .size(15.0)
+                            .strong()
+                            .color(if gen_active {
+                                self.text_color()
+                            } else {
+                                self.subtle_text()
+                            });
+                        let gen_btn = if let Some(tex) = self.ui_icons.get("settings") {
+                            egui::Button::image_and_text(
+                                egui::Image::new(tex).fit_to_exact_size(egui::vec2(16.0, 16.0)),
+                                gen_text,
+                            )
+                        } else {
+                            egui::Button::new(gen_text)
+                        }
                         .fill(Self::fade(self.card_hover_bg(), gen_anim))
                         .rounding(10.0);
 
@@ -4320,16 +5835,22 @@ impl Vault64App {
 
                         let acc_active = self.settings_subtab == SettingsSubTab::Account;
                         let acc_anim = ctx.animate_bool(ui.id().with("set_acc_sub"), acc_active);
-                        let acc_btn = egui::Button::new(
-                            egui::RichText::new("👤 Account")
-                                .size(15.0)
-                                .strong()
-                                .color(if acc_active {
-                                    self.text_color()
-                                } else {
-                                    self.subtle_text()
-                                }),
-                        )
+                        let acc_text = egui::RichText::new("Account")
+                            .size(15.0)
+                            .strong()
+                            .color(if acc_active {
+                                self.text_color()
+                            } else {
+                                self.subtle_text()
+                            });
+                        let acc_btn = if let Some(tex) = self.ui_icons.get("account") {
+                            egui::Button::image_and_text(
+                                egui::Image::new(tex).fit_to_exact_size(egui::vec2(16.0, 16.0)),
+                                acc_text,
+                            )
+                        } else {
+                            egui::Button::new(acc_text)
+                        }
                         .fill(Self::fade(self.card_hover_bg(), acc_anim))
                         .rounding(10.0);
 
@@ -4402,8 +5923,8 @@ impl Vault64App {
                                         if ui
                                             .selectable_value(
                                                 &mut self.config.theme,
-                                                AppTheme::Aero,
-                                                "Aero Glass",
+                                                AppTheme::LiquidGlass,
+                                                "Liquid Glass",
                                             )
                                             .clicked()
                                         {
@@ -4513,7 +6034,7 @@ impl Vault64App {
                                     });
                                 });
 
-                            self.paint_aero_glass(ui.painter(), gen_resp.response.rect, 0.0);
+                            self.paint_liquid_glass(ui.painter(), gen_resp.response.rect, 0.0);
                         }
                         SettingsSubTab::Account => {
                             // Status Banner
@@ -4551,7 +6072,7 @@ impl Vault64App {
                                     .inner_margin(14.0)
                                     .show(ui, |ui| {
                                         ui.horizontal(|ui| {
-                                            ui.label(if *is_err { "❌" } else { "✅" });
+                                            self.icon_img(ui, if *is_err { "error" } else { "check" }, "", 16.0);
                                             ui.label(
                                                 egui::RichText::new(msg).color(text_col).strong(),
                                             );
@@ -4616,7 +6137,7 @@ impl Vault64App {
                                     }
                                 });
 
-                            self.paint_aero_glass(ui.painter(), prof_resp.response.rect, 0.0);
+                            self.paint_liquid_glass(ui.painter(), prof_resp.response.rect, 0.0);
 
                             ui.add_space(16.0);
 
@@ -4668,7 +6189,7 @@ impl Vault64App {
                                     }
                                 });
 
-                            self.paint_aero_glass(ui.painter(), email_resp.response.rect, 0.0);
+                            self.paint_liquid_glass(ui.painter(), email_resp.response.rect, 0.0);
 
                             ui.add_space(16.0);
 
@@ -4730,7 +6251,7 @@ impl Vault64App {
                                     }
                                 });
 
-                            self.paint_aero_glass(ui.painter(), pass_resp.response.rect, 0.0);
+                            self.paint_liquid_glass(ui.painter(), pass_resp.response.rect, 0.0);
 
                             ui.add_space(16.0);
 
@@ -4754,7 +6275,7 @@ impl Vault64App {
                                                     .add_sized(
                                                         [130.0, 34.0],
                                                         egui::Button::new(
-                                                            egui::RichText::new("🚪 Sign Out")
+                                                            egui::RichText::new("Sign Out")
                                                                 .color(self.danger_color()),
                                                         ),
                                                     )
@@ -4767,7 +6288,7 @@ impl Vault64App {
                                     });
                                 });
 
-                            self.paint_aero_glass(ui.painter(), signout_resp.response.rect, 0.0);
+                            self.paint_liquid_glass(ui.painter(), signout_resp.response.rect, 0.0);
 
                             ui.add_space(16.0);
 
@@ -4870,6 +6391,16 @@ impl Vault64App {
         }
 
         if do_logout {
+            if !self.user_id.is_empty() && !self.access_token.is_empty() {
+                let uid = self.user_id.clone();
+                let token = self.access_token.clone();
+                std::thread::spawn(move || {
+                    let _ = supabase_set_currently_playing(&uid, &token, None);
+                });
+            }
+            self.user_id.clear();
+            self.access_token.clear();
+            self.friends.clear();
             self.config.remembered_username = None;
             self.save_config();
             self.login_password.clear();
@@ -4919,6 +6450,9 @@ impl eframe::App for Vault64App {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
                     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                 } else if event.id == tray.quit_id {
+                    if !self.user_id.is_empty() && !self.access_token.is_empty() {
+                        let _ = supabase_set_currently_playing(&self.user_id, &self.access_token, None);
+                    }
                     std::process::exit(0);
                 }
             }
@@ -4932,6 +6466,20 @@ impl eframe::App for Vault64App {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                 }
                 _ => {}
+            }
+        }
+
+        // Auto-refresh friends list & live status when on the Friends tab
+        if self.state == AppState::Launcher
+            && self.tab == LauncherTab::Friends
+            && !self.access_token.is_empty()
+            && !self.friends_loading
+        {
+            let should_refresh = self
+                .last_friends_fetch
+                .map_or(true, |t| t.elapsed() >= Duration::from_secs(12));
+            if should_refresh {
+                self.fetch_friends();
             }
         }
 
@@ -5055,7 +6603,8 @@ fn main() -> eframe::Result<()> {
     let mut viewport = egui::ViewportBuilder::default()
         .with_inner_size([1040.0, 700.0])
         .with_min_inner_size([820.0, 560.0])
-        .with_title("Vault64 Launcher");
+        .with_title("Vault64 Launcher")
+        .with_transparent(true);
 
     if let Some(icon) = load_app_icon() {
         viewport = viewport.with_icon(icon);
